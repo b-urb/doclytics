@@ -156,7 +156,17 @@ async fn process_document_by_id(client: &Client, ollama: &Ollama, model: &str, b
         attempt += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     };
+    if is_tagged(&document, &fields) {
+        slog_scope::info!("Document {} is already tagged, skipping", id);
+        return Ok(());
+    }
     process_documents_batch(&vec![document], ollama, model, &prompt_base, client, &fields, base_url, mode).await
+}
+
+fn is_tagged(document: &Document, fields: &[Field]) -> bool {
+    fields.iter().filter(|f| f.name == "tagged").any(|f| {
+        document.custom_fields.iter().any(|cf| cf.field == f.id && cf.value == Some(Value::Bool(true)))
+    })
 }
 
 async fn process_documents(client: &Client, ollama: &Ollama, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -288,6 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, server::router(token, queue)).await {
             slog_scope::error!("Webhook server stopped: {}", e);
+            std::process::exit(1);
         }
     });
 
@@ -361,5 +372,20 @@ mod tests {
 
         let empty_json_str = "No JSON object or array here";
         assert!(extract_json_object(empty_json_str).is_err());
+    }
+
+    #[test]
+    fn test_is_tagged() {
+        let fields = vec![Field { id: 3, name: "tagged".into(), data_type: "boolean".into() }];
+        let mut doc: Document = serde_json::from_value(serde_json::json!({
+            "id": 1, "correspondent": null, "document_type": null, "storage_path": null, "title": "t",
+            "content": "", "created": "", "created_date": null, "modified": "", "added": "",
+            "archive_serial_number": null, "original_file_name": null, "archived_file_name": null,
+            "owner": null, "notes": [], "tags": [], "user_can_change": true,
+            "custom_fields": [{"field": 3, "value": false}]
+        })).unwrap();
+        assert!(!is_tagged(&doc, &fields));
+        doc.custom_fields[0].value = Some(Value::Bool(true));
+        assert!(is_tagged(&doc, &fields));
     }
 }
