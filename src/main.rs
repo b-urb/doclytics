@@ -4,6 +4,7 @@ mod logger;
 mod paperless_defaultfields;
 mod util;
 mod error;
+mod server;
 
 use ollama_rs::{
     Ollama,
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value};
 use std::env;
 use crate::llm_api::generate_response;
-use crate::paperless::{get_data_from_paperless, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
+use crate::paperless::{get_data_from_paperless, get_document, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
 use crate::paperless_defaultfields::extract_default_fields;
 
@@ -106,7 +107,7 @@ fn init_ollama_client(host: &str, port: u16, secure_endpoint: bool) -> Ollama {
 }
 
 // Refactor the main process into a function for better readability
-async fn process_documents(client: &Client, ollama: &Ollama, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn prompt_and_mode() -> (String, Mode) {
     let language = env::var("LANGUAGE").unwrap_or_else(|_| "EN".to_string()).to_uppercase();
     let base_prompt;
 
@@ -139,7 +140,37 @@ async fn process_documents(client: &Client, ollama: &Ollama, model: &str, base_u
 
     let mode_env = env::var("MODE").unwrap_or_else(|_| "0".to_string());
     let mode_int = mode_env.parse::<i32>().unwrap_or(0);
-    let mode = Mode::from_int(mode_int);
+    (prompt_base, Mode::from_int(mode_int))
+}
+
+async fn process_document_by_id(client: &Client, ollama: &Ollama, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let (prompt_base, mode) = prompt_and_mode();
+    let fields = query_custom_fields(client, base_url).await?;
+    let mut attempt = 1;
+    let document = loop {
+        match get_document(client, base_url, id).await {
+            Ok(document) => break document,
+            Err(e) if attempt < 5 => slog_scope::warn!("Document {} not readable yet (attempt {}): {}", id, attempt, e),
+            Err(e) => return Err(e.to_string().into()),
+        }
+        attempt += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    };
+    if is_tagged(&document, &fields) {
+        slog_scope::info!("Document {} is already tagged, skipping", id);
+        return Ok(());
+    }
+    process_documents_batch(&vec![document], ollama, model, &prompt_base, client, &fields, base_url, mode).await
+}
+
+fn is_tagged(document: &Document, fields: &[Field]) -> bool {
+    fields.iter().filter(|f| f.name == "tagged").any(|f| {
+        document.custom_fields.iter().any(|cf| cf.field == f.id && cf.value == Some(Value::Bool(true)))
+    })
+}
+
+async fn process_documents(client: &Client, ollama: &Ollama, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
     match get_data_from_paperless(&client, &base_url, filter).await {
         Ok(mut data) => {
@@ -257,7 +288,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let default_filter = env::var("PAPERLESS_FILTER").unwrap_or_else(|_| "NOT tagged=true".to_string());
 
-    process_documents(&client, &ollama, &model, &base_url, default_filter.as_str()).await
+    let Some(token) = env::var("DOCLYTICS_WEBHOOK_TOKEN").ok().filter(|t| !t.is_empty()) else {
+        return process_documents(&client, &ollama, &model, &base_url, default_filter.as_str()).await;
+    };
+    let port: u16 = env::var("DOCLYTICS_PORT").unwrap_or_else(|_| "3000".to_string()).parse()?;
+    let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    slog_scope::info!("Webhook server listening on port {}", port);
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, server::router(token, queue)).await {
+            slog_scope::error!("Webhook server stopped: {}", e);
+            std::process::exit(1);
+        }
+    });
+
+    if let Err(e) = process_documents(&client, &ollama, &model, &base_url, default_filter.as_str()).await {
+        slog_scope::error!("Error while processing pending documents: {}", e);
+    }
+    while let Some(id) = queued.recv().await {
+        if let Err(e) = process_document_by_id(&client, &ollama, &model, &base_url, id).await {
+            slog_scope::error!("Error while processing document {}: {}", id, e);
+        }
+    }
+    Ok(())
 }
 
 fn extract_json_object(input: &str) -> Result<String, String> {
@@ -319,5 +372,20 @@ mod tests {
 
         let empty_json_str = "No JSON object or array here";
         assert!(extract_json_object(empty_json_str).is_err());
+    }
+
+    #[test]
+    fn test_is_tagged() {
+        let fields = vec![Field { id: 3, name: "tagged".into(), data_type: "boolean".into() }];
+        let mut doc: Document = serde_json::from_value(serde_json::json!({
+            "id": 1, "correspondent": null, "document_type": null, "storage_path": null, "title": "t",
+            "content": "", "created": "", "created_date": null, "modified": "", "added": "",
+            "archive_serial_number": null, "original_file_name": null, "archived_file_name": null,
+            "owner": null, "notes": [], "tags": [], "user_can_change": true,
+            "custom_fields": [{"field": 3, "value": false}]
+        })).unwrap();
+        assert!(!is_tagged(&doc, &fields));
+        doc.custom_fields[0].value = Some(Value::Bool(true));
+        assert!(is_tagged(&doc, &fields));
     }
 }
