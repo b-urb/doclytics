@@ -2,10 +2,14 @@
 
 This repository holds a Rust tool that enriches paperless-ngx documents using a local LLM.
 
+## Skills
+
+Use `ponytail` for all work here. Do not use the superpowers skills (brainstorming, plans) in this repo.
+
 ## Documentation
 
 Documentation for this system lives in **Outline**, at
-<https://docs.homelab.internal>. It is the documentation tool for this homelab
+<https://docs.int.burbn.de>. It is the documentation tool for this homelab
 — not a README, not a comment in a manifest, not a task record.
 
 **Any change to how something behaves must be documented there as part of the
