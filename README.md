@@ -3,7 +3,7 @@
 ![Doclytics Logo(created by Dall E)](doclytics-logo.webp)
 ## Description
 
-Doclytics is a straightforward Rust-based tool that integrates with the paperless-ngx API to fetch and update document metadata. It primarily leverages a local language model, ollama, to extract and generate metadata for documents stored in a Paperless document library. The tool uses `reqwest` for making HTTP requests and `serde_json` for handling JSON data, ensuring seamless communication with the Paperless API and efficient data processing.
+Doclytics is a straightforward Rust-based tool that integrates with the paperless-ngx API to fetch and update document metadata. It uses a language model, by default a local ollama and optionally any OpenAI-compatible provider such as OpenRouter, to extract and generate metadata for documents stored in a Paperless document library. The tool uses `reqwest` for making HTTP requests and `serde_json` for handling JSON data, ensuring seamless communication with the Paperless API and efficient data processing.
 
 By interfacing directly with ollama, Doclytics automates the extraction of specified metadata from documents, utilizing the local LLM's capabilities to analyze document content and produce the required metadata in a JSON format. This metadata is then used to update the respective documents in the Paperless library, aiming to improve document organization and retrievability without overly complex processes or configurations.
 
@@ -52,10 +52,14 @@ The application requires setting environment variables for its configuration. Be
 | `PAPERLESS_BASE_URL`      | Yes     | None                                         | The base URL for the Paperless API.                                                                                                                                                                                                                                                                                                                                                                   |
 | `PAPERLESS_FILTER`        | NO      | "NOT tagged=true"                            | Filter string that filters the documents to be fetched from paperless                                                                                                                                                                                                                                                                                                                                 |
 | `LANGUAGE`                | No      | "EN"                                  | Allow to use translated base prompts (Support: EN, DE)                                                                                                                                                                                                                                                                                                                                                |
-| `OLLAMA_HOST`             | No      | "localhost"                                  | The hostname where the Ollama service is running.                                                                                                                                                                                                                                                                                                                                                     |
-| `OLLAMA_PORT`             | No      | "11434"                                      | The port on which the Ollama service is accessible.                                                                                                                                                                                                                                                                                                                                                   |
-| `OLLAMA_SECURE_ENDPOINT`  | No      | "false"                                      | Whether to use HTTPS (`true`) or HTTP (`false`) for Ollama.                                                                                                                                                                                                                                                                                                                                           |
-| `OLLAMA_MODEL`            | No      | "llama2:13b"                                 | The specific Ollama model to be used for processing.                                                                                                                                                                                                                                                                                                                                                  |
+| `LLM_BASE_URL`            | No      | `http(s)://OLLAMA_HOST:OLLAMA_PORT/v1`       | Base URL of any OpenAI-compatible chat-completions API (Ollama, OpenRouter, vLLM, LM Studio). Doclytics calls `LLM_BASE_URL/chat/completions`. |
+| `LLM_API_KEY`             | No      | None                                         | API key, sent as `Authorization: Bearer`. Needed for hosted providers such as OpenRouter; leave unset for a local Ollama. |
+| `LLM_MODEL`               | No      | `OLLAMA_MODEL`                               | Model name as the provider spells it, e.g. `openai/gpt-4o-mini` on OpenRouter or `llama3.1:8b` on Ollama. |
+| `DOCLYTICS_ZDR`           | No      | "false"                                      | `true`: only route to OpenRouter zero-data-retention endpoints. A model without one fails instead of falling back. See [LLM providers](#llm-providers). |
+| `OLLAMA_HOST`             | No      | "localhost"                                  | Hostname of the Ollama service. Only used when `LLM_BASE_URL` is unset. |
+| `OLLAMA_PORT`             | No      | "11434"                                      | Port of the Ollama service. Only used when `LLM_BASE_URL` is unset. |
+| `OLLAMA_SECURE_ENDPOINT`  | No      | "false"                                      | Whether to use HTTPS (`true`) or HTTP (`false`) for Ollama. Only used when `LLM_BASE_URL` is unset. |
+| `OLLAMA_MODEL`            | No      | "llama2:13b"                                 | Model to use when `LLM_MODEL` is unset. |
 | `BASE_PROMPT`             | No      | see [Example Prompt](example/example.prompt) | Prompt given to the model, for requesting metadata.<br/> Should contain the custom fields in paperless that you want doclytics.                                                                                                                                                                                                                                                                       |
 | `LOG_LEVEL`               | No      | INFO                                         | Log level                                                                                                                                                                                                                                                                                                                                                                                             |
 | `MODE`                    | No      | 0                                            | :warning: **Experimental**: Mode of operation. <br/>  0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred. |
@@ -69,6 +73,24 @@ The application requires setting environment variables for its configuration. Be
 
 Make sure to set the required environment variables (`PAPERLESS_TOKEN` and `PAPERLESS_BASE_URL`) before running the application. Optional variables have default values and will use those defaults if not explicitly set.
 For Development these should be defined in a `.env` file located at the root of your project directory.
+
+## LLM providers
+
+Doclytics talks to one OpenAI-compatible chat-completions endpoint. Ollama, OpenRouter, vLLM and LM Studio all serve one.
+
+* **Local Ollama (default):** set nothing, or the `OLLAMA_*` variables as before. Doclytics uses Ollama's OpenAI-compatible `/v1` endpoint (Ollama 0.1.24 or newer; the model needs a chat template, which every library model has).
+* **OpenRouter:**
+  ```bash
+  LLM_BASE_URL=https://openrouter.ai/api/v1
+  LLM_API_KEY=sk-or-...
+  LLM_MODEL=openai/gpt-4o-mini
+  DOCLYTICS_ZDR=true
+  ```
+* **vLLM / LM Studio / others:** point `LLM_BASE_URL` at the server's `/v1` and set `LLM_MODEL`.
+
+**Key handling:** pass `LLM_API_KEY` through the environment from a secret store (Docker/Kubernetes secret, `.env` that is not committed). Doclytics sends it only to `LLM_BASE_URL` and never logs it. The paperless token is never sent to the LLM provider.
+
+**Zero data retention:** a hosted provider receives the full text of every document. `DOCLYTICS_ZDR=true` adds `"provider": {"zdr": true, "data_collection": "deny"}` to every request, so OpenRouter only routes to endpoints that retain no data ([list](https://openrouter.ai/api/v1/endpoints/zdr)). If the model has no such endpoint, OpenRouter answers 404, doclytics logs the error and leaves the document untagged; it never falls back to a retaining endpoint. The flag is OpenRouter-specific: other servers ignore the field (strict gateways may reject it with 400), so it gives no guarantee there and doclytics warns at startup. Accepted values: `true`/`false`, `1`/`0`, `yes`/`no`; anything else stops doclytics at startup.
 
 ## Docker Integration
 

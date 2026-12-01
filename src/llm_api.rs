@@ -1,23 +1,138 @@
-use ollama_rs::generation::completion::GenerationResponse;
-use ollama_rs::generation::completion::request::GenerationRequest;
-use ollama_rs::Ollama;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::Client;
+use serde_json::{json, Value};
+
+pub struct LlmClient {
+    http: Client,
+    url: String,
+    zdr: bool,
+}
+
+pub struct LlmConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub zdr: bool,
+}
+
+impl LlmConfig {
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let base_url = var("LLM_BASE_URL").filter(|v| !v.is_empty()).unwrap_or_else(|| {
+            let secure = var("OLLAMA_SECURE_ENDPOINT").and_then(|v| v.parse::<bool>().ok()).unwrap_or(false);
+            let host = var("OLLAMA_HOST").unwrap_or_else(|| "localhost".to_string());
+            let port = var("OLLAMA_PORT").and_then(|v| v.parse::<u16>().ok()).unwrap_or(11434);
+            format!("{}://{}:{}/v1", if secure { "https" } else { "http" }, host, port)
+        });
+        let zdr = match var("DOCLYTICS_ZDR").map(|v| v.trim().to_lowercase()) {
+            None => false,
+            Some(v) => match v.as_str() {
+                "true" | "1" | "yes" => true,
+                "false" | "0" | "no" | "" => false,
+                _ => return Err(format!("DOCLYTICS_ZDR must be true or false, got {:?}", v)),
+            },
+        };
+        Ok(LlmConfig {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: var("LLM_API_KEY").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+            model: var("LLM_MODEL").filter(|m| !m.is_empty()).or_else(|| var("OLLAMA_MODEL")).filter(|m| !m.is_empty()).unwrap_or_else(|| "llama2:13b".to_string()),
+            zdr,
+        })
+    }
+}
+
+impl LlmClient {
+    pub fn new(config: &LlmConfig) -> Self {
+        let mut headers = HeaderMap::new();
+        if let Some(key) = &config.api_key {
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {}", key)).expect("Invalid LLM_API_KEY"));
+        }
+        LlmClient {
+            http: Client::builder().default_headers(headers).build().expect("Failed to build LLM client"),
+            url: format!("{}/chat/completions", config.base_url),
+            zdr: config.zdr,
+        }
+    }
+}
+
+pub fn request_body(model: &str, prompt: &str, zdr: bool) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    if zdr {
+        body["provider"] = json!({"zdr": true, "data_collection": "deny"});
+    }
+    body
+}
+
+pub fn response_content(body: &Value) -> Result<String, String> {
+    if let Some(err) = body.get("error") {
+        return Err(format!("LLM provider error: {}", err));
+    }
+    body.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("LLM response has no message content: {}", body))
+}
 
 pub async fn generate_response(
-    ollama: &Ollama,
+    llm: &LlmClient,
     model: &String,
     prompt: String,
-) -> std::result::Result<GenerationResponse, Box<dyn std::error::Error>> {
-    let res = ollama
-        .generate(GenerationRequest::new(model.clone(), prompt))
-        .await;
-    match res { 
-        Ok(res) => {
-           slog_scope::debug!("Response from ollama:\n {}", res.response);
-            Ok(res)
-        },
-        Err(e) => {
-            slog_scope::error!("{}", e);
-            Err(e.into())
-        }
+) -> Result<String, Box<dyn std::error::Error>> {
+    let res = llm.http.post(&llm.url).json(&request_body(model, &prompt, llm.zdr)).send().await?;
+    let status = res.status();
+    let text = res.text().await?;
+    if !status.is_success() {
+        return Err(format!("LLM request failed with {}: {}", status, text).into());
+    }
+    let content = response_content(&serde_json::from_str(&text)?)?;
+    slog_scope::debug!("Response from LLM:\n {}", content);
+    Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn config(vars: &[(&str, &str)]) -> Result<LlmConfig, String> {
+        let map: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        LlmConfig::from_vars(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn legacy_ollama_vars_still_work() {
+        let c = config(&[("OLLAMA_HOST", "ollama"), ("OLLAMA_PORT", "1234"), ("OLLAMA_SECURE_ENDPOINT", "true"), ("OLLAMA_MODEL", "m")]).unwrap();
+        assert_eq!(c.base_url, "https://ollama:1234/v1");
+        assert_eq!(c.model, "m");
+        assert!(c.api_key.is_none() && !c.zdr);
+        assert_eq!(config(&[]).unwrap().base_url, "http://localhost:11434/v1");
+    }
+
+    #[test]
+    fn llm_vars_win() {
+        let c = config(&[("LLM_BASE_URL", "https://openrouter.ai/api/v1/"), ("LLM_MODEL", "a/b"), ("OLLAMA_MODEL", "m"), ("LLM_API_KEY", "k"), ("DOCLYTICS_ZDR", "TRUE")]).unwrap();
+        assert_eq!(c.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(c.model, "a/b");
+        assert_eq!(c.api_key.as_deref(), Some("k"));
+        assert!(c.zdr);
+        assert!(config(&[("DOCLYTICS_ZDR", "maybe")]).is_err());
+        assert_eq!(config(&[("LLM_MODEL", ""), ("OLLAMA_MODEL", "m"), ("LLM_API_KEY", " k\n")]).map(|c| (c.model, c.api_key)).unwrap(), ("m".to_string(), Some("k".to_string())));
+    }
+
+    #[test]
+    fn zdr_sets_provider_preferences() {
+        assert!(request_body("m", "p", false).get("provider").is_none());
+        let body = request_body("m", "p", true);
+        assert_eq!(body["provider"]["zdr"], true);
+        assert_eq!(body["provider"]["data_collection"], "deny");
+    }
+
+    #[test]
+    fn response_errors_are_errors() {
+        assert_eq!(response_content(&json!({"choices": [{"message": {"content": "x"}}]})).unwrap(), "x");
+        assert!(response_content(&json!({"error": {"code": 404}})).is_err());
+        assert!(response_content(&json!({"choices": [{"message": {"content": null}}]})).is_err());
     }
 }
