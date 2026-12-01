@@ -1,11 +1,7 @@
 name: Deploy Release
 on:
   push:
-    branches:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
-      - '[0-9]+.[0-9]+.[0-9]+'
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
       - '[0-9]+.[0-9]+.[0-9]+'
 env:
   CI: true
@@ -34,26 +30,23 @@ jobs:
         run: |
           cargo install cargo-edit
       - name: Update Cargo Version
-        env:
-          VERSION: ${{ github.head_ref || github.ref_name }}
-        run: cargo set-version ${{ env.VERSION }}
+        run: cargo set-version ${{ github.ref_name }}
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: doclytics-${{ env.BRANCH_NAME }}-${{ matrix.os }}
+          name: doclytics-${{ github.ref_name }}-${{ matrix.os }}
           path: |
             ./target/${{ matrix.target }}/release/doclytics${{ matrix.os == 'windows-latest' && '.exe' || '' }}
       - name: Get Release Upload URL
         id: get_upload_url
         env:
           GITHUB_TOKEN: ${{ secrets.PAT }}
-          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         shell: bash
         run: |
           upload_url=$(curl -H "Authorization: token $GITHUB_TOKEN" \
-                https://api.github.com/repos/${{ github.repository }}/releases/tags/${BRANCH_NAME} \
+                https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ github.ref_name }} \
                 | jq -r '.upload_url' | sed 's/{?name,label}//')
           echo "UPLOAD_URL=${upload_url}" >> $GITHUB_OUTPUT
       - name: Upload Asset
@@ -61,9 +54,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.PAT }}
           ASSET_PATH: ./target/${{ matrix.target }}/release/doclytics${{ matrix.os == 'windows-latest' && '.exe' || '' }}
-          ASSET_NAME: doclytics-${{ env.BRANCH_NAME }}-${{ matrix.os }}
+          ASSET_NAME: doclytics-${{ github.ref_name }}-${{ matrix.os }}
           UPLOAD_URL: ${{ steps.get_upload_url.outputs.UPLOAD_URL }}
-          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
         run: |
           curl -X POST -H "Authorization: token $GITHUB_TOKEN" -H "Content-Type: application/zip" --data-binary @$ASSET_PATH "${UPLOAD_URL}?name=${ASSET_NAME}&label=${ASSET_NAME}"
   build-docker:
@@ -72,9 +64,6 @@ jobs:
     permissions:
       packages: write
       contents: read
-    if: ${{ github.ref }} != 'master' && ${{ github.ref }} != 'development'
-    env:
-      BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -93,21 +82,13 @@ jobs:
           username: ${{github.actor}}
           password: ${{secrets.GITHUB_TOKEN}}
       - name: Build and push
-        env:
-          VERSION: ${{ github.head_ref || github.ref_name }}
         uses: docker/build-push-action@v7
         with:
           context: .
           push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/doclytics:${{ env.BRANCH_NAME }}
-          platforms: linux/amd64,linux/arm64
-      - name: Build and push to GitHub Container Registry
-        env:
-          VERSION: ${{ github.head_ref || github.ref_name }}
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: true
-          tags: ghcr.io/b-urb/doclytics:${{ env.BRANCH_NAME }}
+          build-args: VERSION=${{ github.ref_name }}
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/doclytics:${{ github.ref_name }}
+            ghcr.io/b-urb/doclytics:${{ github.ref_name }}
           platforms: linux/amd64,linux/arm64
 

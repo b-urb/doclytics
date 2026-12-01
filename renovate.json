@@ -3,9 +3,6 @@
   "extends": [
     "config:recommended"
   ],
-  "baseBranches": [
-    "development"
-  ],
   "packageRules": [
     {
       "matchUpdateTypes": ["minor"],

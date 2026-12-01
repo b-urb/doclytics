@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - master
-      - development
   pull_request:
     branches:
       - 'master'
@@ -17,8 +16,6 @@ permissions:
 jobs:
   build:
     runs-on: ${{ matrix.os }}
-    env:
-      BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -41,17 +38,16 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: doclytics-${{ env.BRANCH_NAME }}-${{ matrix.os }}
+          name: doclytics-${{ matrix.os }}
           path: |
            ./target/${{ matrix.target }}/release/doclytics${{ matrix.os == 'windows-latest' && '.exe' || '' }}
   build-docker:
     needs: build
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
     runs-on: ubuntu-latest
     permissions:
       packages: write
       contents: read
-    env:
-      BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -75,17 +71,18 @@ jobs:
           context: .
           push: true
           tags: |
-            ghcr.io/b-urb/doclytics:${{ env.BRANCH_NAME }}
-            bjoern5urban/doclytics:${{ env.BRANCH_NAME }}
+            ghcr.io/b-urb/doclytics:master
+            bjoern5urban/doclytics:master
 
           platforms: linux/amd64,linux/arm64
   release:
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
       issues: write
       pull-requests: write
-    if: ${{ github.ref }} == 'master' || ${{ github.ref }} == 'development'
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -97,7 +94,7 @@ jobs:
         with:
           node-version: 24
       - name: Install dependencies
-        run: npm install -g semantic-release @saithodev/semantic-release-backmerge @semantic-release/github @semantic-release/exec
+        run: npm install -g semantic-release @semantic-release/github
       - name: Release
         env:
           GITHUB_TOKEN: ${{ secrets.PAT }}
