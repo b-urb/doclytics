@@ -146,7 +146,16 @@ fn prompt_and_mode() -> (String, Mode) {
 async fn process_document_by_id(client: &Client, ollama: &Ollama, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
     let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
-    let document = get_document(client, base_url, id).await.map_err(|e| e.to_string())?;
+    let mut attempt = 1;
+    let document = loop {
+        match get_document(client, base_url, id).await {
+            Ok(document) => break document,
+            Err(e) if attempt < 5 => slog_scope::warn!("Document {} not readable yet (attempt {}): {}", id, attempt, e),
+            Err(e) => return Err(e.to_string().into()),
+        }
+        attempt += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    };
     process_documents_batch(&vec![document], ollama, model, &prompt_base, client, &fields, base_url, mode).await
 }
 
