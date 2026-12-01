@@ -32,6 +32,7 @@ jobs:
       - name: Update Cargo Version
         env:
           VERSION: ${{ github.ref_name }}
+        shell: bash
         run: cargo set-version "$VERSION"
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
