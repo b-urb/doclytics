@@ -62,6 +62,8 @@ The application requires setting environment variables for its configuration. Be
 | `DOCLYTICS_TAGS`          | No      | 0                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
 | `DOCLYTICS_DOCTYPE`       | No      | 0                                            | :warning: **Experimental**: Mode of operation. <br/>  0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred. |
 | `DOCLYTICS_CORRESPONDENT` | No      | 0                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
+| `DOCLYTICS_WEBHOOK_TOKEN` | No      | None                                         | Shared secret for the webhook server. Set it to run doclytics as a server, see [Webhook mode](#webhook-mode). Unset: doclytics processes pending documents once and exits. |
+| `DOCLYTICS_PORT`          | No      | 3000                                         | Port of the webhook server.                                                                                                                                                                                                                                                                                                                                                                           |
 
 
 
@@ -116,6 +118,29 @@ models or else you might not get any parseable json back at all.
 If you want to explicitly reanalyze a specific document, the easiest way would be to set the `tagged` custom field to 
 false in the UI.
 
+
+### Webhook mode
+
+By default doclytics processes every document matching `PAPERLESS_FILTER` once and exits (run it on a schedule).
+With `DOCLYTICS_WEBHOOK_TOKEN` set it instead stays running: it processes pending documents once at startup, then
+listens on `DOCLYTICS_PORT` for paperless to report new documents and processes each one right away, one at a time.
+
+`POST /webhook/document` with the JSON body `{"document_id": <id>}` (number or numeric string) and the header
+`Authorization: Bearer <DOCLYTICS_WEBHOOK_TOKEN>` answers `202 Accepted` and queues the document. A missing or wrong
+token gets `401`, a body without a valid id `400`.
+
+Set it up in paperless-ngx under Workflows:
+
+1. Trigger: **Document Added**.
+2. Action: **Webhook**
+   - URL: `http://<doclytics-host>:3000/webhook/document`
+   - Use parameters for webhook body: on, send webhook payload as JSON: on
+   - Webhook params: `document_id` = `{{doc_id}}`
+   - Webhook headers: `Authorization` = `Bearer <your token>`
+
+If doclytics runs on the paperless host or in its internal network, keep paperless's
+`PAPERLESS_WEBHOOKS_ALLOW_INTERNAL_REQUESTS` at its default `true`, and include the port in
+`PAPERLESS_WEBHOOKS_ALLOWED_PORTS` if you restricted it.
 
 ## Contributing
 

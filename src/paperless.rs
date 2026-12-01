@@ -106,6 +106,16 @@ pub async fn get_next_data_from_paperless(client: &Client,
 }
 
 
+pub async fn get_document(
+    client: &Client,
+    base_url: &str,
+    id: u32,
+) -> Result<Document, Box<dyn StdError + Send + Sync>> {
+    slog_scope::info!("Retrieve document {} from paperless", id);
+    let response = client.get(format!("{}/api/documents/{}/", base_url, id)).send().await?;
+    Ok(response.error_for_status()?.json().await?)
+}
+
 pub fn parse_document_response(json: &str) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
     let data: Result<Response<Document>, _> = serde_json::from_str(json);
     match data {
