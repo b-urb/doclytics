@@ -30,7 +30,9 @@ jobs:
         run: |
           cargo install cargo-edit
       - name: Update Cargo Version
-        run: cargo set-version ${{ github.ref_name }}
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: cargo set-version "$VERSION"
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
       - name: Upload artifact
@@ -43,10 +45,11 @@ jobs:
         id: get_upload_url
         env:
           GITHUB_TOKEN: ${{ secrets.PAT }}
+          VERSION: ${{ github.ref_name }}
         shell: bash
         run: |
           upload_url=$(curl -H "Authorization: token $GITHUB_TOKEN" \
-                https://api.github.com/repos/${{ github.repository }}/releases/tags/${{ github.ref_name }} \
+                "https://api.github.com/repos/${{ github.repository }}/releases/tags/${VERSION}" \
                 | jq -r '.upload_url' | sed 's/{?name,label}//')
           echo "UPLOAD_URL=${upload_url}" >> $GITHUB_OUTPUT
       - name: Upload Asset
