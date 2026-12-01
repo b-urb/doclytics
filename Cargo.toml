@@ -7,10 +7,9 @@ edition = "2021"
 
 [dependencies]
 tokio = { version = "1.37.0", features = ["full"] }
-ollama-rs = "0.3.0"
 reqwest = {version = "0.13.0", features = ["json"]}
 serde_json = "1.0.116"
-serde = "1.0.200"
+serde = { version = "1.0.200", features = ["derive"] }
 substring = "1.4.5"
 slog = "2.7"
 slog-term = "2.8"

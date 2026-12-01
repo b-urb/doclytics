@@ -6,10 +6,6 @@ mod util;
 mod error;
 mod server;
 
-use ollama_rs::{
-    Ollama,
-};
-
 use reqwest::{Client};
 use std::result::Result;
 
@@ -19,7 +15,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
 use std::env;
-use crate::llm_api::generate_response;
+use crate::llm_api::{generate_response, LlmClient, LlmConfig};
 use crate::paperless::{get_data_from_paperless, get_document, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
 use crate::paperless_defaultfields::extract_default_fields;
@@ -99,13 +95,6 @@ fn init_paperless_client(token: &str) -> Client {
         .expect("Failed to build client")
 }
 
-// Initialize Ollama client
-fn init_ollama_client(host: &str, port: u16, secure_endpoint: bool) -> Ollama {
-    let protocol = if secure_endpoint { "https" } else { "http" };
-    let ollama_base_url = format!("{}://{}", protocol, host);
-    Ollama::new(ollama_base_url, port)
-}
-
 // Refactor the main process into a function for better readability
 fn prompt_and_mode() -> (String, Mode) {
     let language = env::var("LANGUAGE").unwrap_or_else(|_| "EN".to_string()).to_uppercase();
@@ -143,7 +132,7 @@ fn prompt_and_mode() -> (String, Mode) {
     (prompt_base, Mode::from_int(mode_int))
 }
 
-async fn process_document_by_id(client: &Client, ollama: &Ollama, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
+async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
     let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
     let mut attempt = 1;
@@ -160,7 +149,7 @@ async fn process_document_by_id(client: &Client, ollama: &Ollama, model: &str, b
         slog_scope::info!("Document {} is already tagged, skipping", id);
         return Ok(());
     }
-    process_documents_batch(&vec![document], ollama, model, &prompt_base, client, &fields, base_url, mode).await
+    process_documents_batch(&vec![document], llm, model, &prompt_base, client, &fields, base_url, mode).await
 }
 
 fn is_tagged(document: &Document, fields: &[Field]) -> bool {
@@ -169,13 +158,13 @@ fn is_tagged(document: &Document, fields: &[Field]) -> bool {
     })
 }
 
-async fn process_documents(client: &Client, ollama: &Ollama, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
     match get_data_from_paperless(&client, &base_url, filter).await {
         Ok(mut data) => {
             loop {
-                process_documents_batch(&data.results, ollama, model, &prompt_base, client, &fields, base_url, mode).await?;
+                process_documents_batch(&data.results, llm, model, &prompt_base, client, &fields, base_url, mode).await?;
 
                 if let Some(url) = data.next {
                     match get_next_data_from_paperless(&client, url.as_str()).await {
@@ -197,37 +186,37 @@ async fn process_documents(client: &Client, ollama: &Ollama, model: &str, base_u
     Ok(())
 }
 
-async fn process_documents_batch(documents: &Vec<Document>, ollama: &Ollama, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
+async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
     let tag_mode = create_mode_from_env("DOCLYTICS_TAGS");
     let doctype_mode = create_mode_from_env("DOCLYTICS_DOCTYPE");
     let correspondent_mode = create_mode_from_env("DOCLYTICS_CORRESPONDENT");
 
     Ok(for document in documents {
         slog_scope::trace!("Document Content: {}", document.content);
-        slog_scope::info!("Generate Response with LLM {}", "model");
+        slog_scope::info!("Generate Response with LLM {}", model);
         slog_scope::debug!("with Prompt: {}", prompt_base);
 
-        generate_response_and_extract_data(ollama, &model, &prompt_base, client, &fields, base_url, mode, &document).await;
+        generate_response_and_extract_data(llm, &model, &prompt_base, client, &fields, base_url, mode, &document).await;
         let default_fields = get_default_fields(client, base_url, PaperlessDefaultFieldType::Tag).await;
         match default_fields {
             Ok(default_fields) => {
                 match tag_mode {
                     Mode::NoAnalyze => (),
                     _ =>
-                        if let Some(err) = extract_default_fields(ollama, &model, &prompt_base, client, &default_fields, base_url, &document, tag_mode, PaperlessDefaultFieldType::Tag).await {
+                        if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, tag_mode, PaperlessDefaultFieldType::Tag).await {
                             slog_scope::error!("Error while getting tags: {:?}", err);
                         }
                 }
                 match doctype_mode {
                     Mode::NoAnalyze => (),
                     _ =>
-                        if let Some(err) = extract_default_fields(ollama, &model, &prompt_base, client, &default_fields, base_url, &document, doctype_mode, PaperlessDefaultFieldType::DocumentType).await {
+                        if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, doctype_mode, PaperlessDefaultFieldType::DocumentType).await {
                             slog_scope::error!("Error while getting doctype: {:?}", err);
                         }
                 }
                 match correspondent_mode {
                     Mode::NoAnalyze => (),
-                    _ => if let Some(err) = extract_default_fields(ollama, &model, &prompt_base, client, &default_fields, base_url, &document, correspondent_mode, PaperlessDefaultFieldType::Correspondent).await {
+                    _ => if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, correspondent_mode, PaperlessDefaultFieldType::Correspondent).await {
                         slog_scope::error!("Error while getting correspondents: {:?}", err);
                     }
                 }
@@ -237,15 +226,15 @@ async fn process_documents_batch(documents: &Vec<Document>, ollama: &Ollama, mod
     })
 }
 
-async fn generate_response_and_extract_data(ollama: &Ollama, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode, document: &Document) {
+async fn generate_response_and_extract_data(llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode, document: &Document) {
     let prompt = format!("{} {}", prompt_base, document.content);
 
-    match generate_response(ollama, &model.to_string(), prompt).await {
+    match generate_response(llm, &model.to_string(), prompt).await {
         Ok(res) => {
             // Log the response from the generate_response call
-            slog_scope::debug!("LLM Response: {}", res.response);
+            slog_scope::debug!("LLM Response: {}", res);
 
-            match extract_json_object(&res.response) {
+            match extract_json_object(&res) {
                 Ok(json_str) => {
                     // Log successful JSON extraction
                     slog_scope::debug!("Extracted JSON Object: {}", json_str);
@@ -274,22 +263,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url = env::var("PAPERLESS_BASE_URL").expect("PAPERLESS_BASE_URL is not set in .env file");
     let client = init_paperless_client(&token);
 
-    let ollama_host = env::var("OLLAMA_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let ollama_port = env::var("OLLAMA_PORT")
-        .unwrap_or_else(|_| "11434".to_string())
-        .parse::<u16>().unwrap_or(11434);
-    let ollama_secure_endpoint = env::var("OLLAMA_SECURE_ENDPOINT")
-        .unwrap_or_else(|_| "false".to_string())
-        .parse::<bool>().unwrap_or(false);
-
-    let ollama = init_ollama_client(&ollama_host, ollama_port, ollama_secure_endpoint);
-
-    let model = env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama2:13b".to_string());
+    let llm_config = LlmConfig::from_vars(|k| env::var(k).ok()).unwrap_or_else(|e| panic!("{}", e));
+    slog_scope::info!("Using LLM {} at {} (zero data retention: {})", llm_config.model, llm_config.base_url, llm_config.zdr);
+    let llm = LlmClient::new(&llm_config);
+    let model = llm_config.model.clone();
 
     let default_filter = env::var("PAPERLESS_FILTER").unwrap_or_else(|_| "NOT tagged=true".to_string());
 
     let Some(token) = env::var("DOCLYTICS_WEBHOOK_TOKEN").ok().filter(|t| !t.is_empty()) else {
-        return process_documents(&client, &ollama, &model, &base_url, default_filter.as_str()).await;
+        return process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await;
     };
     let port: u16 = env::var("DOCLYTICS_PORT").unwrap_or_else(|_| "3000".to_string()).parse()?;
     let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
@@ -302,11 +284,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    if let Err(e) = process_documents(&client, &ollama, &model, &base_url, default_filter.as_str()).await {
+    if let Err(e) = process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await {
         slog_scope::error!("Error while processing pending documents: {}", e);
     }
     while let Some(id) = queued.recv().await {
-        if let Err(e) = process_document_by_id(&client, &ollama, &model, &base_url, id).await {
+        if let Err(e) = process_document_by_id(&client, &llm, &model, &base_url, id).await {
             slog_scope::error!("Error while processing document {}: {}", id, e);
         }
     }

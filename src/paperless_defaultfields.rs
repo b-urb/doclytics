@@ -1,8 +1,7 @@
-use ollama_rs::Ollama;
 use reqwest::Client;
 use serde::de::StdError;
 use crate::{extract_json_object, Document, Field, Mode};
-use crate::llm_api::generate_response;
+use crate::llm_api::{generate_response, LlmClient};
 use crate::paperless::{get_default_fields, update_document_default_fields, update_document_fields, DefaultField, PaperlessDefaultFieldType};
 
  const ANSWER_INSTRUCTION: &'static str = "The result should be a only a non-nested one dimensional json array of correctly quoted strings and nothing else. The answer should start and end with the square bracket. The document is: ";
@@ -25,7 +24,7 @@ async fn construct_correspondent_prompt(client: &Client, base_url: &str) -> Resu
 }
 
 
-pub async fn extract_default_fields(ollama: &Ollama, model: &str, prompt_base: &String, client: &Client, fields: &Vec<DefaultField>, base_url: &str, document: &Document, mode: Mode, field_type: PaperlessDefaultFieldType) -> Option<Box<dyn StdError>> {
+pub async fn extract_default_fields(llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<DefaultField>, base_url: &str, document: &Document, mode: Mode, field_type: PaperlessDefaultFieldType) -> Option<Box<dyn StdError>> {
     let prompt = match field_type {
         PaperlessDefaultFieldType::Correspondent => construct_correspondent_prompt(client, base_url).await,
         PaperlessDefaultFieldType::Tag => construct_tag_prompt(client, base_url).await,
@@ -34,12 +33,12 @@ pub async fn extract_default_fields(ollama: &Ollama, model: &str, prompt_base: &
     match prompt {
         Ok(prompt) => {
             let prompt_with_document = prompt + &*ANSWER_INSTRUCTION + &*document.content;
-            match generate_response(ollama, &model.to_string(), prompt_with_document).await {
+            match generate_response(llm, &model.to_string(), prompt_with_document).await {
                 Ok(res) => {
                     // Log the response from the generate_response call
-                    slog_scope::debug!("LLM Response: {}", res.response);
+                    slog_scope::debug!("LLM Response: {}", res);
 
-                    match extract_json_object(&res.response) {
+                    match extract_json_object(&res) {
                         Ok(json_str) => {
                             // Log successful JSON extraction
                             slog_scope::debug!("Extracted JSON Object: {}", json_str);
