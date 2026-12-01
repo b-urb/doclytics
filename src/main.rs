@@ -265,6 +265,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let llm_config = LlmConfig::from_vars(|k| env::var(k).ok()).unwrap_or_else(|e| panic!("{}", e));
     slog_scope::info!("Using LLM {} at {} (zero data retention: {})", llm_config.model, llm_config.base_url, llm_config.zdr);
+    if llm_config.zdr && !llm_config.base_url.contains("openrouter.ai") {
+        slog_scope::warn!("DOCLYTICS_ZDR is only enforced by OpenRouter; {} ignores or rejects it", llm_config.base_url);
+    }
     let llm = LlmClient::new(&llm_config);
     let model = llm_config.model.clone();
 

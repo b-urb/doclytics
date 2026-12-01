@@ -78,7 +78,7 @@ For Development these should be defined in a `.env` file located at the root of 
 
 Doclytics talks to one OpenAI-compatible chat-completions endpoint. Ollama, OpenRouter, vLLM and LM Studio all serve one.
 
-* **Local Ollama (default):** set nothing, or the `OLLAMA_*` variables as before. Doclytics uses Ollama's `/v1` endpoint.
+* **Local Ollama (default):** set nothing, or the `OLLAMA_*` variables as before. Doclytics uses Ollama's OpenAI-compatible `/v1` endpoint (Ollama 0.1.24 or newer; the model needs a chat template, which every library model has).
 * **OpenRouter:**
   ```bash
   LLM_BASE_URL=https://openrouter.ai/api/v1
@@ -90,7 +90,7 @@ Doclytics talks to one OpenAI-compatible chat-completions endpoint. Ollama, Open
 
 **Key handling:** pass `LLM_API_KEY` through the environment from a secret store (Docker/Kubernetes secret, `.env` that is not committed). Doclytics sends it only to `LLM_BASE_URL` and never logs it. The paperless token is never sent to the LLM provider.
 
-**Zero data retention:** a hosted provider receives the full text of every document. `DOCLYTICS_ZDR=true` adds `"provider": {"zdr": true, "data_collection": "deny"}` to every request, so OpenRouter only routes to endpoints that retain no data ([list](https://openrouter.ai/api/v1/endpoints/zdr)). If the model has no such endpoint, OpenRouter answers 404, doclytics logs the error and leaves the document untagged; it never falls back to a retaining endpoint. The flag is OpenRouter-specific: other servers ignore the field, so it gives no guarantee there. Values other than true/false (`1`/`0`, `yes`/`no`) stop doclytics at startup.
+**Zero data retention:** a hosted provider receives the full text of every document. `DOCLYTICS_ZDR=true` adds `"provider": {"zdr": true, "data_collection": "deny"}` to every request, so OpenRouter only routes to endpoints that retain no data ([list](https://openrouter.ai/api/v1/endpoints/zdr)). If the model has no such endpoint, OpenRouter answers 404, doclytics logs the error and leaves the document untagged; it never falls back to a retaining endpoint. The flag is OpenRouter-specific: other servers ignore the field (strict gateways may reject it with 400), so it gives no guarantee there and doclytics warns at startup. Accepted values: `true`/`false`, `1`/`0`, `yes`/`no`; anything else stops doclytics at startup.
 
 ## Docker Integration
 

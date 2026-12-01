@@ -23,7 +23,7 @@ impl LlmConfig {
             let port = var("OLLAMA_PORT").and_then(|v| v.parse::<u16>().ok()).unwrap_or(11434);
             format!("{}://{}:{}/v1", if secure { "https" } else { "http" }, host, port)
         });
-        let zdr = match var("DOCLYTICS_ZDR").map(|v| v.to_lowercase()) {
+        let zdr = match var("DOCLYTICS_ZDR").map(|v| v.trim().to_lowercase()) {
             None => false,
             Some(v) => match v.as_str() {
                 "true" | "1" | "yes" => true,
@@ -33,8 +33,8 @@ impl LlmConfig {
         };
         Ok(LlmConfig {
             base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: var("LLM_API_KEY").filter(|k| !k.is_empty()),
-            model: var("LLM_MODEL").or_else(|| var("OLLAMA_MODEL")).filter(|m| !m.is_empty()).unwrap_or_else(|| "llama2:13b".to_string()),
+            api_key: var("LLM_API_KEY").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+            model: var("LLM_MODEL").filter(|m| !m.is_empty()).or_else(|| var("OLLAMA_MODEL")).filter(|m| !m.is_empty()).unwrap_or_else(|| "llama2:13b".to_string()),
             zdr,
         })
     }
@@ -118,6 +118,7 @@ mod tests {
         assert_eq!(c.api_key.as_deref(), Some("k"));
         assert!(c.zdr);
         assert!(config(&[("DOCLYTICS_ZDR", "maybe")]).is_err());
+        assert_eq!(config(&[("LLM_MODEL", ""), ("OLLAMA_MODEL", "m"), ("LLM_API_KEY", " k\n")]).map(|c| (c.model, c.api_key)).unwrap(), ("m".to_string(), Some("k".to_string())));
     }
 
     #[test]
