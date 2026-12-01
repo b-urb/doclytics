@@ -127,7 +127,7 @@ listens on `DOCLYTICS_PORT` for paperless to report new documents and processes 
 
 `POST /webhook/document` with the JSON body `{"document_id": <id>}` (number or numeric string) and the header
 `Authorization: Bearer <DOCLYTICS_WEBHOOK_TOKEN>` answers `202 Accepted` and queues the document. A missing or wrong
-token gets `401`, a body without a valid id `400`.
+token gets `401`, a body without a valid id `400`. Documents whose `tagged` field is already `true` are skipped.
 
 Set it up in paperless-ngx under Workflows:
 
