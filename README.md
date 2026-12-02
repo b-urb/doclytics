@@ -88,6 +88,8 @@ Doclytics talks to one OpenAI-compatible chat-completions endpoint. Ollama, Open
   ```
 * **vLLM / LM Studio / others:** point `LLM_BASE_URL` at the server's `/v1` and set `LLM_MODEL`.
 
+**Startup check:** before touching any document, doclytics calls `LLM_BASE_URL/models`. If the backend is unreachable or answers with an error, it exits with code 1 and names the URL it tried. If the configured model is not in the list (on Ollama: not pulled; `llama3.1` also matches `llama3.1:latest`), it exits with code 1 and lists the models the backend has. Fix the URL or run `ollama pull <model>`, then restart.
+
 **Key handling:** pass `LLM_API_KEY` through the environment from a secret store (Docker/Kubernetes secret, `.env` that is not committed). Doclytics sends it only to `LLM_BASE_URL` and never logs it. The paperless token is never sent to the LLM provider.
 
 **Zero data retention:** a hosted provider receives the full text of every document. `DOCLYTICS_ZDR=true` adds `"provider": {"zdr": true, "data_collection": "deny"}` to every request, so OpenRouter only routes to endpoints that retain no data ([list](https://openrouter.ai/api/v1/endpoints/zdr)). If the model has no such endpoint, OpenRouter answers 404, doclytics logs the error and leaves the document untagged; it never falls back to a retaining endpoint. The flag is OpenRouter-specific: other servers ignore the field (strict gateways may reject it with 400), so it gives no guarantee there and doclytics warns at startup. Accepted values: `true`/`false`, `1`/`0`, `yes`/`no`; anything else stops doclytics at startup.

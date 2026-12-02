@@ -15,7 +15,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
 use std::env;
-use crate::llm_api::{generate_response, LlmClient, LlmConfig};
+use crate::llm_api::{ensure_model_available, generate_response, LlmClient, LlmConfig};
 use crate::paperless::{get_data_from_paperless, get_document, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
 use crate::paperless_defaultfields::extract_default_fields;
@@ -270,6 +270,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let llm = LlmClient::new(&llm_config);
     let model = llm_config.model.clone();
+    if let Err(e) = ensure_model_available(&llm, &model).await {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
 
     let default_filter = env::var("PAPERLESS_FILTER").unwrap_or_else(|_| "NOT tagged=true".to_string());
 
