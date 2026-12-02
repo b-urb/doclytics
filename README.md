@@ -96,6 +96,7 @@ flat list of keys: see [example/doclytics.toml](example/doclytics.toml).
 * An unknown key, a nested table, or a `DOCLYTICS_CONFIG` file that cannot be read stops doclytics at startup with exit code 1.
 * Keys must be lower case. Values may be strings, integers or booleans (`ollama_port = 11434`, `doclytics_zdr = true`).
 * The file can hold `paperless_token` and `llm_api_key`: keep it out of git and readable only by doclytics.
+* The [web UI](#web-ui) can edit some keys; mount the file writable (no `:ro`) if you use it.
 
 ```yaml
 services:
@@ -244,6 +245,16 @@ In webhook mode the same port serves a small web UI. `/` shows the last run, how
 failed, and the 20 most recent errors. A document counts as failed when an error was logged while it was processed.
 The counts live in memory and reset on restart.
 
+`/config` edits the model (`llm_model`), the prompt (`base_prompt`) and the four field modes (`mode`,
+`doclytics_tags`, `doclytics_doctype`, `doclytics_correspondent`) in the [config file](#config-file):
+
+* Saving checks the modes are 0, 1 or 2 and that the provider lists the model, then rewrites only those keys in the
+  file. Other keys and comments stay. A value left empty removes the key, so its default applies.
+* Changes apply from the next document, no restart needed.
+* A key set by an environment variable is shown read-only, since the variable overrides the file.
+* The file must be writable by doclytics: mount it without `:ro`. Without `DOCLYTICS_CONFIG` the UI writes
+  `./doclytics.toml`.
+
 `DOCLYTICS_UI_AUTH` decides who may open it:
 
 * `basic` (default): the browser asks for a login. Any user name, the password is `DOCLYTICS_WEBHOOK_TOKEN`.
@@ -252,7 +263,8 @@ The counts live in memory and reset on restart.
   port directly can send the header.
 * `none`: no check. Only behind a proxy that authenticates, or on a trusted network.
 
-The webhook endpoint always needs its Bearer token, whatever this setting.
+The webhook endpoint always needs its Bearer token, whatever this setting. Saving the config refuses requests from
+other sites (`Sec-Fetch-Site`/`Origin` check).
 
 ## Contributing
 

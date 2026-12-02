@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 
 pub const KEYS: &[&str] = &[
     "PAPERLESS_TOKEN", "PAPERLESS_BASE_URL", "PAPERLESS_FILTER",
@@ -13,7 +14,11 @@ pub const KEYS: &[&str] = &[
     "DOCLYTICS_SPLIT_DOCUMENTS", "DOCLYTICS_SPLIT_DELETE_ORIGINAL",
 ];
 
-static FILE: OnceLock<HashMap<String, String>> = OnceLock::new();
+pub const EDITABLE: &[&str] = &["BASE_PROMPT", "LLM_MODEL", "MODE", "DOCLYTICS_TAGS", "DOCLYTICS_DOCTYPE", "DOCLYTICS_CORRESPONDENT"];
+const MODE_KEYS: &[&str] = &["MODE", "DOCLYTICS_TAGS", "DOCLYTICS_DOCTYPE", "DOCLYTICS_CORRESPONDENT"];
+
+static FILE: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn load() -> Result<(), String> {
     let explicit = env::var("DOCLYTICS_CONFIG").ok().filter(|p| !p.is_empty());
@@ -23,8 +28,81 @@ pub fn load() -> Result<(), String> {
         Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
         Err(e) => return Err(format!("cannot read config file {}: {}", path, e)),
     };
-    let _ = FILE.set(values);
+    let _ = PATH.set(PathBuf::from(path));
+    *FILE.write().unwrap_or_else(|e| e.into_inner()) = Some(values);
     Ok(())
+}
+
+pub fn path() -> Option<&'static PathBuf> {
+    PATH.get()
+}
+
+pub fn set_by_env(key: &str) -> bool {
+    env::var_os(key).is_some()
+}
+
+/// Validates the edits (key, value; empty value removes the key), writes them into the config file and reloads it.
+pub fn save(edits: &[(&str, String)]) -> Result<(), String> {
+    let path = path().ok_or("no config file path")?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+    };
+    let (new_text, values) = edit(&text, edits)?;
+    std::fs::write(path, new_text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    *FILE.write().unwrap_or_else(|e| e.into_inner()) = Some(values);
+    Ok(())
+}
+
+fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String, String>), String> {
+    let before = parse(text)?;
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut expected = before.clone();
+    for (key, value) in edits {
+        if !EDITABLE.contains(key) {
+            return Err(format!("{} cannot be edited here", key));
+        }
+        let value = value.replace("\r\n", "\n");
+        let value = if MODE_KEYS.contains(key) { value.trim().to_string() } else { value };
+        if MODE_KEYS.contains(key) && !matches!(value.as_str(), "" | "0" | "1" | "2") {
+            return Err(format!("{} must be 0, 1 or 2, got {:?}", key.to_lowercase(), value));
+        }
+        let name = key.to_lowercase();
+        let active = lines.iter().position(|l| line_key(l) == Some((&name, false)));
+        if value.trim().is_empty() {
+            if let Some(i) = active {
+                lines.remove(i);
+            }
+            expected.remove(*key);
+            continue;
+        }
+        let rendered = if MODE_KEYS.contains(key) { value.clone() } else { serde_json::to_string(&value).map_err(|e| e.to_string())? };
+        let line = format!("{} = {}", name, rendered);
+        match active.or_else(|| lines.iter().position(|l| line_key(l) == Some((&name, true)))) {
+            Some(i) => lines[i] = line,
+            None => lines.push(line),
+        }
+        expected.insert(key.to_string(), value);
+    }
+    let mut new_text = lines.join("\n");
+    new_text.push('\n');
+    let after = parse(&new_text).map_err(|e| format!("edit would break the file: {}", e))?;
+    if after != expected {
+        return Err("the file's layout (a multi-line value?) prevents this edit; change it by hand".to_string());
+    }
+    Ok((new_text, after))
+}
+
+fn line_key(line: &str) -> Option<(&str, bool)> {
+    let trimmed = line.trim_start();
+    let (rest, commented) = match trimmed.strip_prefix('#') {
+        Some(rest) => (rest.trim_start(), true),
+        None => (trimmed, false),
+    };
+    let (key, _) = rest.split_once('=')?;
+    let key = key.trim_end();
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')).then_some((key, commented))
 }
 
 pub fn parse(text: &str) -> Result<HashMap<String, String>, String> {
@@ -61,7 +139,7 @@ pub fn action(var: impl Fn(&str) -> Option<String>, key: &str) -> Result<Action,
 }
 
 pub fn var(key: &str) -> Option<String> {
-    lookup(key, |k| env::var(k).ok(), FILE.get())
+    lookup(key, |k| env::var(k).ok(), FILE.read().unwrap_or_else(|e| e.into_inner()).as_ref())
 }
 
 fn lookup(key: &str, env: impl Fn(&str) -> Option<String>, file: Option<&HashMap<String, String>>) -> Option<String> {
@@ -88,6 +166,26 @@ mod tests {
         assert!(parse("paperles_token = \"x\"").unwrap_err().contains("unknown key"));
         assert!(parse("PAPERLESS_TOKEN = \"x\"").is_err());
         assert!(parse("[paperless]\ntoken = \"x\"").is_err());
+    }
+
+    #[test]
+    fn edits_keep_comments_and_other_keys() {
+        let text = "# my config\npaperless_token = \"t\"\nmode = 1\n# llm_model = \"x\"\nbase_prompt = \"old\"\n";
+        let edits = [("LLM_MODEL", "a/b".to_string()), ("MODE", " 2 ".to_string()), ("BASE_PROMPT", "line \"1\"\r\nline 2".to_string()), ("DOCLYTICS_TAGS", "0".to_string())];
+        let (out, values) = edit(text, &edits).unwrap();
+        assert_eq!(out, "# my config\npaperless_token = \"t\"\nmode = 2\nllm_model = \"a/b\"\nbase_prompt = \"line \\\"1\\\"\\nline 2\"\ndoclytics_tags = 0\n");
+        assert_eq!(values["BASE_PROMPT"], "line \"1\"\nline 2");
+        assert_eq!(values["PAPERLESS_TOKEN"], "t");
+        let (out, values) = edit(&out, &[("BASE_PROMPT", String::new())]).unwrap();
+        assert!(!out.contains("base_prompt") && !values.contains_key("BASE_PROMPT"));
+    }
+
+    #[test]
+    fn rejects_bad_edits() {
+        assert!(edit("", &[("MODE", "3".to_string())]).unwrap_err().contains("0, 1 or 2"));
+        assert!(edit("", &[("PAPERLESS_TOKEN", "x".to_string())]).is_err());
+        let multiline = "base_prompt = \"\"\"\nold\n\"\"\"\n";
+        assert!(edit(multiline, &[("BASE_PROMPT", "new".to_string())]).is_err());
     }
 
     #[test]

@@ -278,7 +278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if llm_config.zdr && !llm_config.base_url.contains("openrouter.ai") {
         slog_scope::warn!("DOCLYTICS_ZDR is only enforced by OpenRouter; {} ignores or rejects it", llm_config.base_url);
     }
-    let llm = LlmClient::new(&llm_config);
+    let llm = std::sync::Arc::new(LlmClient::new(&llm_config));
     let model = llm_config.model.clone();
     if let Err(e) = ensure_model_available(&llm, &model).await {
         eprintln!("Error: {}", e);
@@ -303,8 +303,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     slog_scope::info!("Webhook server and web UI listening on port {} (UI auth: {:?})", port, ui_auth);
+    let app = server::router(token, ui_auth, queue, llm.clone());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, server::router(token, ui_auth, queue)).await {
+        if let Err(e) = axum::serve(listener, app).await {
             slog_scope::error!("Webhook server stopped: {}", e);
             std::process::exit(1);
         }
@@ -314,6 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slog_scope::error!("Error while processing pending documents: {}", e);
     }
     while let Some(id) = queued.recv().await {
+        let model = LlmConfig::from_vars(config::var).map(|c| c.model).unwrap_or_else(|_| model.clone());
         if let Err(e) = process_document_by_id(&client, &llm, &model, &base_url, id).await {
             slog_scope::error!("Error while processing document {}: {}", id, e);
         }

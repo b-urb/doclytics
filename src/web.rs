@@ -1,3 +1,4 @@
+use crate::config;
 use crate::status::Status;
 use chrono::{DateTime, Local};
 
@@ -12,7 +13,7 @@ fn time(t: &DateTime<Local>) -> String {
 }
 
 fn page(title: &str, current: &str, body: &str) -> String {
-    let nav = [("/", "Status")]
+    let nav = [("/", "Status"), ("/config", "Config")]
         .iter()
         .map(|(href, label)| {
             let current = if *href == current { " aria-current=\"page\"" } else { "" };
@@ -55,6 +56,71 @@ pub fn status_page(s: &Status) -> String {
     page("Status", "/", &body)
 }
 
+const MODES: &[(&str, &str)] = &[("0", "0 · do nothing"), ("1", "1 · use existing only"), ("2", "2 · create missing")];
+
+pub fn current(key: &str) -> String {
+    config::var(key).unwrap_or_else(|| match key {
+        "MODE" => "0".to_string(),
+        "DOCLYTICS_TAGS" | "DOCLYTICS_DOCTYPE" | "DOCLYTICS_CORRESPONDENT" => "1".to_string(),
+        _ => String::new(),
+    })
+}
+
+pub enum Notice {
+    None,
+    Saved,
+    Error(String),
+}
+
+pub fn config_page(notice: &Notice) -> String {
+    let field = |key: &str, label: &str, help: &str, control: &dyn Fn(&str, &str) -> String| {
+        let env = config::set_by_env(key);
+        let disabled = if env { " disabled" } else { "" };
+        let help = if env { format!("Set by the environment variable <code>{}</code>; edit it there.", key) } else { help.to_string() };
+        format!(
+            "<div class=\"field\"><label for=\"{k}\">{}</label>{}<p class=\"note\">{}</p></div>",
+            label,
+            control(key, disabled),
+            help,
+            k = key
+        )
+    };
+    let fallback = config::var("OLLAMA_MODEL").filter(|m| !m.is_empty()).unwrap_or_else(|| "llama2:13b".to_string());
+    let text = |key: &str, disabled: &str| {
+        format!("<input id=\"{k}\" name=\"{k}\" value=\"{}\" placeholder=\"{}\"{}>", escape(&current(key)), escape(&fallback), disabled, k = key)
+    };
+    let prompt = |key: &str, disabled: &str| format!("<textarea id=\"{k}\" name=\"{k}\" rows=\"10\"{}>{}</textarea>", disabled, escape(&current(key)), k = key);
+    let mode = |key: &str, disabled: &str| {
+        let value = current(key);
+        let options: String = MODES
+            .iter()
+            .map(|(v, label)| format!("<option value=\"{}\"{}>{}</option>", v, if *v == value { " selected" } else { "" }, label))
+            .collect();
+        format!("<select id=\"{k}\" name=\"{k}\"{}>{}</select>", disabled, options, k = key)
+    };
+    let notice = match notice {
+        Notice::None => String::new(),
+        Notice::Saved => "<p class=\"banner ok\" role=\"status\">Saved. Applies from the next document.</p>".to_string(),
+        Notice::Error(e) => format!("<p class=\"banner danger\" role=\"alert\">Not saved: {}</p>", escape(e)),
+    };
+    let path = config::path().map(|p| p.display().to_string()).unwrap_or_default();
+    let body = format!(
+        "{}<form method=\"post\" action=\"/config\"><section><h2>LLM</h2>{}{}</section>\
+         <section><h2>Field modes</h2>{}{}{}{}</section>\
+         <button type=\"submit\">Save</button>\
+         <p class=\"note\">Writes <code>{}</code>; other keys and comments stay. An environment variable overrides the file.</p></form>",
+        notice,
+        field("LLM_MODEL", "Model", "As the provider spells it. Checked against the provider's model list before saving. Empty: <code>OLLAMA_MODEL</code>.", &text),
+        field("BASE_PROMPT", "Prompt", "Empty: the built-in prompt for <code>LANGUAGE</code>.", &prompt),
+        field("MODE", "Custom fields", "", &mode),
+        field("DOCLYTICS_TAGS", "Tags", "", &mode),
+        field("DOCLYTICS_DOCTYPE", "Document type", "", &mode),
+        field("DOCLYTICS_CORRESPONDENT", "Correspondent", "", &mode),
+        escape(&path)
+    );
+    page("Config", "/config", &body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +140,12 @@ mod tests {
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt; &amp; &quot;y&quot;"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("not yet"));
+    }
+
+    #[test]
+    fn config_page_escapes_errors() {
+        let html = config_page(&Notice::Error("<b>bad</b>".into()));
+        assert!(html.contains("Not saved: &lt;b&gt;bad&lt;/b&gt;"));
+        assert!(html.contains("name=\"DOCLYTICS_TAGS\""));
     }
 }

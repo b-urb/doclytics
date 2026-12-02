@@ -1,14 +1,18 @@
 use axum::{
     body::Bytes,
-    extract::State,
-    http::{header::{AUTHORIZATION, WWW_AUTHENTICATE}, HeaderMap, StatusCode},
+    extract::{Form, State},
+    http::{header::{AUTHORIZATION, HOST, ORIGIN, WWW_AUTHENTICATE}, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
+use crate::llm_api::{ensure_model_available, LlmClient};
+use crate::web::{config_page, Notice};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAuth {
@@ -35,13 +39,63 @@ struct AppState {
     token: String,
     ui_auth: UiAuth,
     queue: UnboundedSender<u32>,
+    llm: Arc<LlmClient>,
 }
 
-pub fn router(token: String, ui_auth: UiAuth, queue: UnboundedSender<u32>) -> Router {
+pub fn router(token: String, ui_auth: UiAuth, queue: UnboundedSender<u32>, llm: Arc<LlmClient>) -> Router {
     Router::new()
         .route("/", get(status_page))
+        .route("/config", get(show_config).post(save_config))
         .route("/webhook/document", post(document_webhook))
-        .with_state(AppState { token, ui_auth, queue })
+        .with_state(AppState { token, ui_auth, queue, llm })
+}
+
+async fn show_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_ui(&headers, &state.token, state.ui_auth) {
+        return response;
+    }
+    Html(config_page(&Notice::None)).into_response()
+}
+
+async fn save_config(State(state): State<AppState>, headers: HeaderMap, Form(form): Form<HashMap<String, String>>) -> Response {
+    if let Err(response) = check_ui(&headers, &state.token, state.ui_auth) {
+        return response;
+    }
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+    }
+    let edits: Vec<(&str, String)> = crate::config::EDITABLE
+        .iter()
+        .filter(|key| !crate::config::set_by_env(key))
+        .filter_map(|key| form.get(*key).map(|v| (*key, v.replace("\r\n", "\n"))))
+        .filter(|(key, value)| *value != crate::web::current(key))
+        .collect();
+    let result = async {
+        if let Some((_, model)) = edits.iter().find(|(key, value)| *key == "LLM_MODEL" && !value.trim().is_empty()) {
+            ensure_model_available(&state.llm, model.trim()).await?;
+        }
+        crate::config::save(&edits)
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            slog_scope::info!("Config saved from web UI: {:?}", edits.iter().map(|(k, _)| k).collect::<Vec<_>>());
+            Html(config_page(&Notice::Saved)).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Html(config_page(&Notice::Error(e)))).into_response(),
+    }
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    let header = |name| headers.get(name).and_then(|v: &axum::http::HeaderValue| v.to_str().ok());
+    if let Some(site) = header("sec-fetch-site") {
+        return matches!(site, "same-origin" | "none");
+    }
+    match (header(ORIGIN.as_str()), header(HOST.as_str())) {
+        (Some(origin), Some(host)) => origin.split_once("://").map(|(_, h)| h) == Some(host),
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
 async fn status_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -130,6 +184,23 @@ mod tests {
         assert_eq!(check_request(&HeaderMap::new(), body, "s3cret"), Err(StatusCode::UNAUTHORIZED));
         assert_eq!(check_request(&auth("Bearer wrong"), body, "s3cret"), Err(StatusCode::UNAUTHORIZED));
         assert_eq!(check_request(&auth("s3cret"), body, "s3cret"), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn refuses_cross_site_posts() {
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        assert!(same_origin(&headers(&[("sec-fetch-site", "same-origin")])));
+        assert!(!same_origin(&headers(&[("sec-fetch-site", "cross-site")])));
+        assert!(!same_origin(&headers(&[("sec-fetch-site", "same-site")])));
+        assert!(same_origin(&headers(&[("origin", "http://doc:3000"), ("host", "doc:3000")])));
+        assert!(!same_origin(&headers(&[("origin", "https://evil.example"), ("host", "doc:3000")])));
+        assert!(same_origin(&HeaderMap::new()));
     }
 
     #[test]

@@ -33,3 +33,16 @@ ul.errors li:first-child { border-top: 0; }
 ul.errors time { color: var(--muted); margin-right: 8px; }
 .ok { color: var(--ok); }
 .danger { color: var(--danger); }
+
+.field { margin-bottom: 16px; }
+.field:last-child { margin-bottom: 0; }
+label { display: block; font-weight: 600; margin-bottom: 4px; }
+input, textarea, select { width: 100%; font: 14px/20px var(--sans); color: var(--text); background: var(--ground); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; }
+input, textarea { font-family: var(--mono); }
+textarea { resize: vertical; }
+input:disabled, textarea:disabled, select:disabled { color: var(--muted); }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+button { font: 600 14px/20px var(--sans); color: var(--on-primary); background: var(--primary); border: 0; border-radius: 4px; padding: 8px 16px; cursor: pointer; }
+.banner { border-radius: 8px; padding: 8px 12px; margin: 0 0 16px; }
+.banner.ok { background: var(--ok-soft); }
+.banner.danger { background: var(--danger-soft); }
