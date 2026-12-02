@@ -1,0 +1,13 @@
+Brightwater Plumbing Ltd.
+12 Example Street, Sampletown
+
+To: Jane Doe, 4 Demo Lane, Sampletown
+
+INVOICE No. 2026-0417
+Date: 14 November 2026
+
+Repair of leaking kitchen tap ........ 85.00 EUR
+Replacement valve .................... 24.50 EUR
+Total due ........................... 109.50 EUR
+
+Please pay within 14 days. Payment overdue reminders incur a 10 EUR fee.

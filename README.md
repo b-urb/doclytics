@@ -1,6 +1,11 @@
 # Doclytics
 
 ![Doclytics Logo(created by Dall E)](doclytics-logo.webp)
+
+![doclytics processing a test invoice: log output, then the custom fields it filled in Paperless](demo/demo.gif)
+
+<sub>Recorded against a throwaway Paperless with a made-up invoice; to re-record see [demo/demo.tape](demo/demo.tape).</sub>
+
 ## Description
 
 Doclytics is a straightforward Rust-based tool that integrates with the paperless-ngx API to fetch and update document metadata. It uses a language model, by default a local ollama and optionally any OpenAI-compatible provider such as OpenRouter, to extract and generate metadata for documents stored in a Paperless document library. The tool uses `reqwest` for making HTTP requests and `serde_json` for handling JSON data, ensuring seamless communication with the Paperless API and efficient data processing.
