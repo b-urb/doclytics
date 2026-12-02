@@ -139,7 +139,7 @@ After a split request doclytics marks the original as `tagged` and does nothing 
 Safeguards:
 
 * Start with `DOCLYTICS_SPLIT_DOCUMENTS=dry-run`: the log lists `Document <id>: would split into pages 1-2,3 (dry run)` and nothing changes.
-* Documents with more than 30 pages are skipped, so the prompt fits a small local model's context.
+* Documents with more than 30 pages are skipped. That caps the prompt at about 45,000 characters (about 12,000 tokens), which is still more than a model with a 4k context (such as the default `llama2:13b`) can read. Give it a model with a larger context, or raise Ollama's `num_ctx`, before turning this on for long scans.
 * The original is kept unless `DOCLYTICS_SPLIT_DELETE_ORIGINAL=true`. Paperless then deletes it once the split documents are consumed.
 * Errors are logged and the document is left as it is. Paperless queues the split, so a failure there shows up only in paperless's own log.
 
