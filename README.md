@@ -68,7 +68,7 @@ The application requires setting environment variables for its configuration. Be
 | `DOCLYTICS_CORRESPONDENT` | `doclytics_correspondent` | No      | 1                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
 | `DOCLYTICS_WEBHOOK_TOKEN` | `doclytics_webhook_token` | No      | None                                         | Shared secret for the webhook server. Set it to run doclytics as a server, see [Webhook mode](#webhook-mode). Unset: doclytics processes pending documents once and exits. |
 | `DOCLYTICS_PORT`          | `doclytics_port` | No      | 3000                                         | Port of the webhook server.                                                                                                                                                                                                                                                                                                                                                                           |
-| `DOCLYTICS_CONFIG`        | —       | No      | `./doclytics.toml` if present                | Path of the optional [config file](#config-file). Set but unreadable: doclytics exits with code 1. |
+| `DOCLYTICS_CONFIG`        | —       | No      | `./doclytics.toml` if present                | Path of the optional [config file](#config-file). Set but unreadable: doclytics exits with code 1. Empty counts as unset. |
 
 
 
@@ -84,7 +84,7 @@ flat list of keys: see [example/doclytics.toml](example/doclytics.toml).
   (`/usr/doclytics/doclytics.toml` in the Docker image). No file: environment variables only, as before.
 * An environment variable that is set (even to an empty value) overrides the file's key.
 * An unknown key, a nested table, or a `DOCLYTICS_CONFIG` file that cannot be read stops doclytics at startup with exit code 1.
-* Values may be strings, numbers or booleans (`ollama_port = 11434`, `doclytics_zdr = true`).
+* Keys must be lower case. Values may be strings, integers or booleans (`ollama_port = 11434`, `doclytics_zdr = true`).
 * The file can hold `paperless_token` and `llm_api_key`: keep it out of git and readable only by doclytics.
 
 ```yaml

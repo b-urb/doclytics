@@ -29,14 +29,14 @@ pub fn parse(text: &str) -> Result<HashMap<String, String>, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     table.into_iter().map(|(key, value)| {
         let name = key.to_uppercase();
-        if !KEYS.contains(&name.as_str()) {
+        if !KEYS.contains(&name.as_str()) || key != key.to_lowercase() {
             return Err(format!("unknown key {:?}", key));
         }
         let value = match value {
             toml::Value::String(s) => s,
             toml::Value::Integer(i) => i.to_string(),
             toml::Value::Boolean(b) => b.to_string(),
-            other => return Err(format!("{}: expected a string, number or boolean, got {}", key, other.type_str())),
+            other => return Err(format!("{}: expected a string, integer or boolean, got {}", key, other.type_str())),
         };
         Ok((name, value))
     }).collect()
@@ -68,6 +68,7 @@ mod tests {
     #[test]
     fn rejects_unknown_keys_and_tables() {
         assert!(parse("paperles_token = \"x\"").unwrap_err().contains("unknown key"));
+        assert!(parse("PAPERLESS_TOKEN = \"x\"").is_err());
         assert!(parse("[paperless]\ntoken = \"x\"").is_err());
     }
 
