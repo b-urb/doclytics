@@ -8,6 +8,8 @@ mod server;
 mod config;
 mod blank_pages;
 mod split;
+mod status;
+mod web;
 
 use reqwest::{Client};
 use std::result::Result;
@@ -187,6 +189,7 @@ async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_u
         }
         Err(e) => slog_scope::error!("Error while interacting with paperless: {}", e),
     }
+    status::run_finished();
     Ok(())
 }
 
@@ -201,6 +204,7 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
         if split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
             continue;
         }
+        let errors_before = status::errors_total();
         slog_scope::trace!("Document Content: {}", document.content);
         slog_scope::info!("Generate Response with LLM {}", model);
         slog_scope::debug!("with Prompt: {}", prompt_base);
@@ -224,6 +228,7 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
             }
         }
         blank_pages::remove_blank_pages(client, base_url, &document, blank_config).await;
+        status::document_done(errors_before);
     })
 }
 
@@ -273,7 +278,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if llm_config.zdr && !llm_config.base_url.contains("openrouter.ai") {
         slog_scope::warn!("DOCLYTICS_ZDR is only enforced by OpenRouter; {} ignores or rejects it", llm_config.base_url);
     }
-    let llm = LlmClient::new(&llm_config);
+    let llm = std::sync::Arc::new(LlmClient::new(&llm_config));
     let model = llm_config.model.clone();
     if let Err(e) = ensure_model_available(&llm, &model).await {
         eprintln!("Error: {}", e);
@@ -291,11 +296,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await;
     };
     let port: u16 = config::var("DOCLYTICS_PORT").unwrap_or_else(|| "3000".to_string()).parse()?;
+    let ui_auth = server::UiAuth::from_var(config::var("DOCLYTICS_UI_AUTH")).unwrap_or_else(|e| {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    });
     let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    slog_scope::info!("Webhook server listening on port {}", port);
+    slog_scope::info!("Webhook server and web UI listening on port {} (UI auth: {:?})", port, ui_auth);
+    let app = server::router(token, ui_auth, queue, llm.clone());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, server::router(token, queue)).await {
+        if let Err(e) = axum::serve(listener, app).await {
             slog_scope::error!("Webhook server stopped: {}", e);
             std::process::exit(1);
         }
@@ -305,6 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slog_scope::error!("Error while processing pending documents: {}", e);
     }
     while let Some(id) = queued.recv().await {
+        let model = LlmConfig::from_vars(config::var).map(|c| c.model).unwrap_or_else(|_| model.clone());
         if let Err(e) = process_document_by_id(&client, &llm, &model, &base_url, id).await {
             slog_scope::error!("Error while processing document {}: {}", id, e);
         }
