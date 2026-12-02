@@ -5,7 +5,7 @@ services:
   paperless:
     image: ghcr.io/paperless-ngx/paperless-ngx:2.20
     depends_on: [redis]
-    ports: ["8077:8000"]
+    ports: ["127.0.0.1:8077:8000"]
     environment:
       PAPERLESS_REDIS: redis://redis:6379
       PAPERLESS_ADMIN_USER: demo
