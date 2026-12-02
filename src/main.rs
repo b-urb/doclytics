@@ -115,7 +115,7 @@ fn prompt_and_mode() -> (String, Mode) {
          Verwende die wahrscheinlichste Antwort für jedes Feld in der gleichen Sprache wie das Dokument. \
          Die Antwort sollte nur JSON-Daten enthalten, bei denen die Schlüssel und Werte alle in einfacher Textform \
          (keine verschachtelten Objekte) vorliegen, um von einem anderen Programm direkt analysiert werden zu können. \
-         Also keine zusätzlichen Texte oder Erklärungen, der Antworttext sollte mit eckigen Klammern beginnen und enden, \
+         Also keine zusätzlichen Texte oder Erklärungen, der Antworttext sollte mit geschweiften Klammern beginnen und enden, \
          die das JSON-Objekt umfassen ".to_string(),
         _ => base_prompt = "Please extract metadata\
         from the provided document and return it in JSON format.\
