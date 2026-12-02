@@ -78,8 +78,12 @@ pub fn response_content(body: &Value) -> Result<String, String> {
 }
 
 pub fn check_model(body: &Value, model: &str) -> Result<(), String> {
-    let ids: Vec<&str> = body["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
-    if ids.iter().any(|id| *id == model || *id == format!("{}:latest", model)) {
+    let Some(list) = body["data"].as_array() else {
+        return Err(format!("LLM backend returned no model list: {}", body));
+    };
+    let ids: Vec<&str> = list.iter().filter_map(|m| m["id"].as_str()).collect();
+    let bare = |id: &str| id.trim_end_matches(":latest").to_string();
+    if ids.iter().any(|id| bare(id) == bare(model)) {
         return Ok(());
     }
     Err(format!("model {:?} is not available; available models: {}", model, if ids.is_empty() { "none".to_string() } else { ids.join(", ") }))
@@ -158,7 +162,9 @@ mod tests {
         assert!(check_model(&body, "a/b").is_ok());
         assert!(check_model(&body, "llama2").is_ok());
         assert_eq!(check_model(&body, "x").unwrap_err(), "model \"x\" is not available; available models: llama2:latest, a/b");
-        assert!(check_model(&json!({}), "x").unwrap_err().ends_with("none"));
+        assert!(check_model(&json!({"data": [{"id": "llama2"}]}), "llama2:latest").is_ok());
+        assert!(check_model(&json!({"data": []}), "x").unwrap_err().ends_with("none"));
+        assert!(check_model(&json!({"error": "x"}), "x").unwrap_err().contains("no model list"));
     }
 
     #[test]
