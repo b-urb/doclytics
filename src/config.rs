@@ -43,6 +43,11 @@ pub fn set_by_env(key: &str) -> bool {
 
 /// Validates the edits (key, value; empty value removes the key), writes them into the config file and reloads it.
 pub fn save(edits: &[(&str, String)]) -> Result<(), String> {
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    if edits.is_empty() {
+        return Ok(());
+    }
     let path = path().ok_or("no config file path")?;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -64,7 +69,7 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
             return Err(format!("{} cannot be edited here", key));
         }
         let value = value.replace("\r\n", "\n");
-        let value = if MODE_KEYS.contains(key) { value.trim().to_string() } else { value };
+        let value = if *key == "BASE_PROMPT" { value } else { value.trim().to_string() };
         if MODE_KEYS.contains(key) && !matches!(value.as_str(), "" | "0" | "1" | "2") {
             return Err(format!("{} must be 0, 1 or 2, got {:?}", key.to_lowercase(), value));
         }

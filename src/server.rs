@@ -67,12 +67,12 @@ async fn save_config(State(state): State<AppState>, headers: HeaderMap, Form(for
     let edits: Vec<(&str, String)> = crate::config::EDITABLE
         .iter()
         .filter(|key| !crate::config::set_by_env(key))
-        .filter_map(|key| form.get(*key).map(|v| (*key, v.replace("\r\n", "\n"))))
+        .filter_map(|key| form.get(*key).map(|v| (*key, if *key == "BASE_PROMPT" { v.replace("\r\n", "\n") } else { v.trim().to_string() })))
         .filter(|(key, value)| *value != crate::web::current(key))
         .collect();
     let result = async {
         if let Some((_, model)) = edits.iter().find(|(key, value)| *key == "LLM_MODEL" && !value.trim().is_empty()) {
-            ensure_model_available(&state.llm, model.trim()).await?;
+            ensure_model_available(&state.llm, model).await?;
         }
         crate::config::save(&edits)
     }
