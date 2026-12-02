@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 pub struct LlmClient {
     http: Client,
+    base_url: String,
     url: String,
     zdr: bool,
 }
@@ -48,6 +49,7 @@ impl LlmClient {
         }
         LlmClient {
             http: Client::builder().default_headers(headers).build().expect("Failed to build LLM client"),
+            base_url: config.base_url.clone(),
             url: format!("{}/chat/completions", config.base_url),
             zdr: config.zdr,
         }
@@ -73,6 +75,31 @@ pub fn response_content(body: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| format!("LLM response has no message content: {}", body))
+}
+
+pub fn check_model(body: &Value, model: &str) -> Result<(), String> {
+    let Some(list) = body["data"].as_array() else {
+        return Err(format!("LLM backend returned no model list: {}", body));
+    };
+    let ids: Vec<&str> = list.iter().filter_map(|m| m["id"].as_str()).collect();
+    let bare = |id: &str| id.trim_end_matches(":latest").to_string();
+    if ids.iter().any(|id| bare(id) == bare(model)) {
+        return Ok(());
+    }
+    Err(format!("model {:?} is not available; available models: {}", model, if ids.is_empty() { "none".to_string() } else { ids.join(", ") }))
+}
+
+pub async fn ensure_model_available(llm: &LlmClient, model: &str) -> Result<(), String> {
+    let url = format!("{}/models", llm.base_url);
+    let res = llm.http.get(&url).timeout(std::time::Duration::from_secs(30)).send().await
+        .map_err(|e| format!("LLM backend unreachable at {}: {}", url, e))?;
+    let status = res.status();
+    let text = res.text().await.map_err(|e| format!("LLM backend at {} failed: {}", url, e))?;
+    if !status.is_success() {
+        return Err(format!("LLM backend at {} answered {}: {}", url, status, text));
+    }
+    let body = serde_json::from_str(&text).map_err(|e| format!("LLM backend at {} returned no model list: {}", url, e))?;
+    check_model(&body, model)
 }
 
 pub async fn generate_response(
@@ -127,6 +154,17 @@ mod tests {
         let body = request_body("m", "p", true);
         assert_eq!(body["provider"]["zdr"], true);
         assert_eq!(body["provider"]["data_collection"], "deny");
+    }
+
+    #[test]
+    fn model_check() {
+        let body = json!({"data": [{"id": "llama2:latest"}, {"id": "a/b"}]});
+        assert!(check_model(&body, "a/b").is_ok());
+        assert!(check_model(&body, "llama2").is_ok());
+        assert_eq!(check_model(&body, "x").unwrap_err(), "model \"x\" is not available; available models: llama2:latest, a/b");
+        assert!(check_model(&json!({"data": [{"id": "llama2"}]}), "llama2:latest").is_ok());
+        assert!(check_model(&json!({"data": []}), "x").unwrap_err().ends_with("none"));
+        assert!(check_model(&json!({"error": "x"}), "x").unwrap_err().contains("no model list"));
     }
 
     #[test]
