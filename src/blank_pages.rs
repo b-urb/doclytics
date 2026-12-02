@@ -1,28 +1,17 @@
 use reqwest::Client;
 use crate::paperless::{delete_pages, download_archive};
+use crate::config::{action, Action};
 use crate::Document;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Removal {
-    Off,
-    DryRun,
-    On,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
-    pub removal: Removal,
+    pub removal: Action,
     pub threshold: usize,
 }
 
 impl Config {
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let removal = match var("DOCLYTICS_REMOVE_BLANK_PAGES").map(|v| v.trim().to_lowercase()).as_deref() {
-            None | Some("false" | "0" | "no" | "") => Removal::Off,
-            Some("true" | "1" | "yes") => Removal::On,
-            Some("dry-run") => Removal::DryRun,
-            Some(v) => return Err(format!("DOCLYTICS_REMOVE_BLANK_PAGES must be true, false or dry-run, got {:?}", v)),
-        };
+        let removal = action(&var, "DOCLYTICS_REMOVE_BLANK_PAGES")?;
         let threshold = match var("DOCLYTICS_BLANK_PAGE_THRESHOLD").filter(|v| !v.trim().is_empty()) {
             None => 10,
             Some(v) => v.trim().parse().map_err(|_| format!("DOCLYTICS_BLANK_PAGE_THRESHOLD must be a whole number, got {:?}", v))?,
@@ -57,32 +46,38 @@ pub fn text_matches_content(texts: &[String], content: &str) -> bool {
     extracted * 10 >= non_whitespace(content) * 9
 }
 
-pub async fn remove_blank_pages(client: &Client, base_url: &str, document: &Document, config: Config) {
-    if config.removal == Removal::Off {
-        return;
-    }
+pub async fn read_pages(client: &Client, base_url: &str, document: &Document, check: &str) -> Option<Vec<String>> {
     let id = document.id;
     let is_pdf = document.original_file_name.as_deref().is_some_and(|n| n.to_lowercase().ends_with(".pdf"));
     if !is_pdf || document.archived_file_name.is_none() {
-        slog_scope::debug!("Document {}: no archived PDF, blank page check skipped", id);
-        return;
+        slog_scope::debug!("Document {}: no archived PDF, {} skipped", id, check);
+        return None;
     }
     let texts = match download_archive(client, base_url, id).await.map_err(|e| e.to_string())
         .and_then(|pdf| page_texts(&pdf).map_err(|e| e.to_string())) {
         Ok(texts) => texts,
         Err(e) => {
-            slog_scope::warn!("Document {}: blank page check skipped, cannot read archived PDF: {}", id, e);
-            return;
+            slog_scope::warn!("Document {}: {} skipped, cannot read archived PDF: {}", id, check, e);
+            return None;
         }
     };
     if document.page_count != Some(texts.len()) {
-        slog_scope::warn!("Document {}: archived PDF has {} pages, paperless counts {:?}; still being reprocessed, blank page check skipped", id, texts.len(), document.page_count);
-        return;
+        slog_scope::warn!("Document {}: archived PDF has {} pages, paperless counts {:?}; still being reprocessed, {} skipped", id, texts.len(), document.page_count, check);
+        return None;
     }
     if !text_matches_content(&texts, &document.content) {
-        slog_scope::warn!("Document {}: text read from the archived PDF does not match paperless's content, blank page check skipped", id);
+        slog_scope::warn!("Document {}: text read from the archived PDF does not match paperless's content, {} skipped", id, check);
+        return None;
+    }
+    Some(texts)
+}
+
+pub async fn remove_blank_pages(client: &Client, base_url: &str, document: &Document, config: Config) {
+    if config.removal == Action::Off {
         return;
     }
+    let id = document.id;
+    let Some(texts) = read_pages(client, base_url, document, "blank page check").await else { return };
     let blank = blank_pages(&texts, config.threshold);
     if blank.is_empty() {
         if texts.len() > 1 && texts.iter().all(|t| is_blank(t, config.threshold)) {
@@ -90,7 +85,7 @@ pub async fn remove_blank_pages(client: &Client, base_url: &str, document: &Docu
         }
         return;
     }
-    if config.removal == Removal::DryRun {
+    if config.removal == Action::DryRun {
         slog_scope::info!("Document {}: would remove blank pages {:?} of {} (dry run)", id, blank, texts.len());
         return;
     }
@@ -134,9 +129,9 @@ mod tests {
             let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             Config::from_vars(move |k| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()))
         };
-        assert_eq!(config(&[]).unwrap(), Config { removal: Removal::Off, threshold: 10 });
-        assert_eq!(config(&[("DOCLYTICS_REMOVE_BLANK_PAGES", "TRUE"), ("DOCLYTICS_BLANK_PAGE_THRESHOLD", "25")]).unwrap(), Config { removal: Removal::On, threshold: 25 });
-        assert_eq!(config(&[("DOCLYTICS_REMOVE_BLANK_PAGES", "dry-run")]).unwrap().removal, Removal::DryRun);
+        assert_eq!(config(&[]).unwrap(), Config { removal: Action::Off, threshold: 10 });
+        assert_eq!(config(&[("DOCLYTICS_REMOVE_BLANK_PAGES", "TRUE"), ("DOCLYTICS_BLANK_PAGE_THRESHOLD", "25")]).unwrap(), Config { removal: Action::On, threshold: 25 });
+        assert_eq!(config(&[("DOCLYTICS_REMOVE_BLANK_PAGES", "dry-run")]).unwrap().removal, Action::DryRun);
         assert!(config(&[("DOCLYTICS_REMOVE_BLANK_PAGES", "maybe")]).is_err());
         assert!(config(&[("DOCLYTICS_BLANK_PAGE_THRESHOLD", "-1")]).is_err());
     }
