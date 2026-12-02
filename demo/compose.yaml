@@ -3,7 +3,7 @@ services:
   redis:
     image: docker.io/library/redis:8
   paperless:
-    image: ghcr.io/paperless-ngx/paperless-ngx:2.20
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.5
     depends_on: [redis]
     ports: ["127.0.0.1:8077:8000"]
     environment:
