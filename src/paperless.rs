@@ -528,6 +528,13 @@ mod tests {
     }
 
     #[test]
+    fn parses_paperless_3_custom_fields_response_without_all() {
+        let json = r#"{"count":1,"next":null,"previous":null,"results":[{"id":1,"name":"tagged","data_type":"boolean","extra_data":{"select_options":[],"default_currency":null},"document_count":63}]}"#;
+        let data: Response<Field> = serde_json::from_str(json).unwrap();
+        assert_eq!(data.results[0].name, "tagged");
+    }
+
+    #[test]
     fn tags_are_merged_into_existing_tags() {
         let d = doc(vec![1, 2], serde_json::json!([]));
         let p = default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![2, 3, 3]).unwrap();
