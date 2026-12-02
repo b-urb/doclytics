@@ -197,31 +197,22 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
         slog_scope::debug!("with Prompt: {}", prompt_base);
 
         generate_response_and_extract_data(llm, &model, &prompt_base, client, &fields, base_url, mode, &document).await;
-        let default_fields = get_default_fields(client, base_url, PaperlessDefaultFieldType::Tag).await;
-        match default_fields {
-            Ok(default_fields) => {
-                match tag_mode {
-                    Mode::NoAnalyze => (),
-                    _ =>
-                        if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, tag_mode, PaperlessDefaultFieldType::Tag).await {
-                            slog_scope::error!("Error while getting tags: {:?}", err);
-                        }
-                }
-                match doctype_mode {
-                    Mode::NoAnalyze => (),
-                    _ =>
-                        if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, doctype_mode, PaperlessDefaultFieldType::DocumentType).await {
-                            slog_scope::error!("Error while getting doctype: {:?}", err);
-                        }
-                }
-                match correspondent_mode {
-                    Mode::NoAnalyze => (),
-                    _ => if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, correspondent_mode, PaperlessDefaultFieldType::Correspondent).await {
-                        slog_scope::error!("Error while getting correspondents: {:?}", err);
+        for (field_mode, field_type) in [
+            (tag_mode, PaperlessDefaultFieldType::Tag),
+            (doctype_mode, PaperlessDefaultFieldType::DocumentType),
+            (correspondent_mode, PaperlessDefaultFieldType::Correspondent),
+        ] {
+            if matches!(field_mode, Mode::NoAnalyze) {
+                continue;
+            }
+            match get_default_fields(client, base_url, field_type).await {
+                Ok(default_fields) => {
+                    if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, field_mode, field_type).await {
+                        slog_scope::error!("Error while getting {}: {:?}", field_type.to_string(), err);
                     }
                 }
+                Err(e) => slog_scope::error!("Error while interacting with paperless: {}", e),
             }
-            Err(e) => slog_scope::error!("Error while interacting with paperless: {}", e),
         }
     })
 }
@@ -240,7 +231,7 @@ async fn generate_response_and_extract_data(llm: &LlmClient, model: &str, prompt
                     slog_scope::debug!("Extracted JSON Object: {}", json_str);
 
                     match serde_json::from_str(&json_str) {
-                        Ok(json) => update_document_fields(client, document.id, &fields, &json, base_url, mode).await.unwrap_or_default(), //TODO: Fix unwrap
+                        Ok(json) => update_document_fields(client, document, &fields, &json, base_url, mode).await.unwrap_or_default(), //TODO: Fix unwrap
                         Err(e) => {
                             slog_scope::error!("Error parsing llm response json {}", e.to_string());
                             slog_scope::debug!("JSON String was: {}", &json_str);
