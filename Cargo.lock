@@ -402,6 +402,7 @@ name = "doclytics"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64",
  "chrono",
  "lazy_static",
  "lopdf",

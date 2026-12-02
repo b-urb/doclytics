@@ -73,6 +73,7 @@ The application requires setting environment variables for its configuration. Be
 | `DOCLYTICS_CORRESPONDENT` | `doclytics_correspondent` | No      | 1                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
 | `DOCLYTICS_WEBHOOK_TOKEN` | `doclytics_webhook_token` | No      | None                                         | Shared secret for the webhook server. Set it to run doclytics as a server, see [Webhook mode](#webhook-mode). Unset: doclytics processes pending documents once and exits. |
 | `DOCLYTICS_PORT`          | `doclytics_port` | No      | 3000                                         | Port of the webhook server.                                                                                                                                                                                                                                                                                                                                                                           |
+| `DOCLYTICS_UI_AUTH`       | `doclytics_ui_auth` | No   | "basic"                                      | How the [web UI](#web-ui) is protected: `basic` (password = `DOCLYTICS_WEBHOOK_TOKEN`), `forward` (an `X-authentik-username` header from forward auth) or `none`. |
 | `DOCLYTICS_REMOVE_BLANK_PAGES` | `doclytics_remove_blank_pages` | No | "false" | `true`: delete blank pages from each processed document. `dry-run`: only log which pages would go. See [Blank page removal](#blank-page-removal). |
 | `DOCLYTICS_BLANK_PAGE_THRESHOLD` | `doclytics_blank_page_threshold` | No | 10 | A page with fewer non-whitespace characters than this counts as blank. |
 | `DOCLYTICS_SPLIT_DOCUMENTS` | `doclytics_split_documents` | No | "false" | `true`: let the LLM find separate documents in one scan and split it. `dry-run`: only log the split. See [Splitting multi-document scans](#splitting-multi-document-scans). |
@@ -236,6 +237,22 @@ Set it up in paperless-ngx under Workflows:
 If doclytics runs on the paperless host or in its internal network, keep paperless's
 `PAPERLESS_WEBHOOKS_ALLOW_INTERNAL_REQUESTS` at its default `true`, and include the port in
 `PAPERLESS_WEBHOOKS_ALLOWED_PORTS` if you restricted it.
+
+### Web UI
+
+In webhook mode the same port serves a small web UI. `/` shows the last run, how many documents were processed and
+failed, and the 20 most recent errors. A document counts as failed when an error was logged while it was processed.
+The counts live in memory and reset on restart.
+
+`DOCLYTICS_UI_AUTH` decides who may open it:
+
+* `basic` (default): the browser asks for a login. Any user name, the password is `DOCLYTICS_WEBHOOK_TOKEN`.
+* `forward`: for a reverse proxy with forward auth (Authentik). Requests need the `X-authentik-username` header the
+  proxy sets after login, so nobody logs in twice. Only expose doclytics through that proxy: anyone who can reach the
+  port directly can send the header.
+* `none`: no check. Only behind a proxy that authenticates, or on a trusted network.
+
+The webhook endpoint always needs its Bearer token, whatever this setting.
 
 ## Contributing
 

@@ -13,7 +13,7 @@ lazy_static! {
         let drain = slog_term::FullFormat::new(decorator).build().fuse();
         let drain = slog::LevelFilter::new(drain, level).fuse();
         let drain = slog_async::Async::new(drain).build().fuse();
-        Logger::root(drain, o!())
+        Logger::root(CaptureErrors(drain), o!())
     };
     static ref LOGGER_GUARD: Mutex<Option<slog_scope::GlobalLoggerGuard>> = Mutex::new(None);
 
@@ -36,4 +36,18 @@ pub fn init() {
     slog_stdlog::init().unwrap();
     let mut guard_store = LOGGER_GUARD.lock().unwrap();
     *guard_store = Some(guard);
+}
+
+struct CaptureErrors<D>(D);
+
+impl<D: Drain> Drain for CaptureErrors<D> {
+    type Ok = D::Ok;
+    type Err = D::Err;
+
+    fn log(&self, record: &slog::Record, values: &slog::OwnedKVList) -> Result<Self::Ok, Self::Err> {
+        if record.level().is_at_least(Level::Error) {
+            crate::status::record_error(record.msg().to_string());
+        }
+        self.0.log(record, values)
+    }
 }
