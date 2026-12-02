@@ -37,7 +37,7 @@ pub fn page_texts(pdf: &[u8]) -> Result<Vec<String>, lopdf::Error> {
 }
 
 fn is_blank(text: &str, threshold: usize) -> bool {
-    text.chars().filter(|c| !c.is_whitespace()).count() < threshold
+    non_whitespace(text) < threshold
 }
 
 pub fn blank_pages(texts: &[String], threshold: usize) -> Vec<u32> {
@@ -46,6 +46,15 @@ pub fn blank_pages(texts: &[String], threshold: usize) -> Vec<u32> {
         .map(|(i, _)| i as u32 + 1)
         .collect();
     if blank.len() == texts.len() { Vec::new() } else { blank }
+}
+
+fn non_whitespace(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+pub fn text_matches_content(texts: &[String], content: &str) -> bool {
+    let extracted: usize = texts.iter().map(|t| non_whitespace(t)).sum();
+    extracted * 10 >= non_whitespace(content) * 9
 }
 
 pub async fn remove_blank_pages(client: &Client, base_url: &str, document: &Document, config: Config) {
@@ -66,8 +75,12 @@ pub async fn remove_blank_pages(client: &Client, base_url: &str, document: &Docu
             return;
         }
     };
-    if document.page_count.is_some_and(|n| n != texts.len()) {
+    if document.page_count != Some(texts.len()) {
         slog_scope::warn!("Document {}: archived PDF has {} pages, paperless counts {:?}; still being reprocessed, blank page check skipped", id, texts.len(), document.page_count);
+        return;
+    }
+    if !text_matches_content(&texts, &document.content) {
+        slog_scope::warn!("Document {}: text read from the archived PDF does not match paperless's content, blank page check skipped", id);
         return;
     }
     let blank = blank_pages(&texts, config.threshold);
@@ -106,6 +119,13 @@ mod tests {
         assert!(blank_pages(&texts(&[""]), 10).is_empty());
         assert!(blank_pages(&texts(&["", " ", "x"]), 10).is_empty());
         assert!(blank_pages(&texts(&[]), 10).is_empty());
+    }
+
+    #[test]
+    fn extraction_that_lost_text_is_rejected() {
+        assert!(text_matches_content(&texts(&["Invoice 4711", ""]), "Invoice 4711"));
+        assert!(text_matches_content(&texts(&["", ""]), ""));
+        assert!(!text_matches_content(&texts(&["Invoice 4711", ""]), "Invoice 4711\nTerms and conditions"));
     }
 
     #[test]

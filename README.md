@@ -115,12 +115,13 @@ Off by default. With `DOCLYTICS_REMOVE_BLANK_PAGES=true`, doclytics checks every
 Safeguards:
 
 * Start with `DOCLYTICS_REMOVE_BLANK_PAGES=dry-run`: the log lists `Document <id>: would remove blank pages [..] of <n> (dry run)` and nothing changes.
-* A single-page document is never changed. If every page looks blank, doclytics removes nothing and logs a warning, since that usually means OCR found no text rather than that the document is empty.
+* A single-page document is never changed. If every page of a longer document looks blank, doclytics removes nothing and logs a warning, since that usually means OCR found no text rather than that the document is empty.
 * Only documents whose original is a PDF and that have an archived version are checked. Images, office files and documents without an archive are skipped.
 * If the archived PDF's page count differs from paperless's `page_count` (paperless is still reprocessing an earlier deletion), the document is skipped.
+* If the text read from the archived PDF has less than 90% of the characters of paperless's own `content`, the PDF text could not be read reliably (unusual fonts) and the document is skipped.
 * Errors are logged and the document is left as it is.
 
-Limits: deletion changes the original file and cannot be undone in paperless. A page with only a photo, drawing or signature and no recognised text counts as blank: run dry-run first, and leave the flag off if your library has such pages. The paperless token needs change permission on the document.
+Limits: deletion changes the original file and cannot be undone in paperless. A page with only a photo, drawing or signature and no recognised text counts as blank: run dry-run first, and leave the flag off if your library has such pages. The paperless token needs change permission on the document. Tested with paperless-ngx 2.20; it needs a version with the `delete_pages` bulk edit method and the `page_count` field.
 
 ## LLM providers
 
