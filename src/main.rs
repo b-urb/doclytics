@@ -6,6 +6,7 @@ mod util;
 mod error;
 mod server;
 mod config;
+mod blank_pages;
 
 use reqwest::{Client};
 use std::result::Result;
@@ -39,6 +40,8 @@ struct Document {
     notes: Vec<String>,
     tags: Vec<u32>,
     user_can_change: bool,
+    #[serde(default)]
+    page_count: Option<usize>,
     custom_fields: Vec<CustomField>, // Change this to match the structure of the custom_fields array
 }
 
@@ -190,6 +193,7 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
     let tag_mode = create_mode_from_env("DOCLYTICS_TAGS");
     let doctype_mode = create_mode_from_env("DOCLYTICS_DOCTYPE");
     let correspondent_mode = create_mode_from_env("DOCLYTICS_CORRESPONDENT");
+    let blank_config = blank_pages::Config::from_vars(config::var)?;
 
     Ok(for document in documents {
         slog_scope::trace!("Document Content: {}", document.content);
@@ -214,6 +218,7 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
                 Err(e) => slog_scope::error!("Error while interacting with paperless: {}", e),
             }
         }
+        blank_pages::remove_blank_pages(client, base_url, &document, blank_config).await;
     })
 }
 
@@ -266,6 +271,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let llm = LlmClient::new(&llm_config);
     let model = llm_config.model.clone();
     if let Err(e) = ensure_model_available(&llm, &model).await {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+
+    if let Err(e) = blank_pages::Config::from_vars(config::var) {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }

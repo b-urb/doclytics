@@ -116,6 +116,20 @@ pub async fn get_document(
     Ok(response.error_for_status()?.json().await?)
 }
 
+pub async fn download_archive(client: &Client, base_url: &str, id: u32) -> Result<Vec<u8>, Box<dyn StdError + Send + Sync>> {
+    let response = client.get(format!("{}/api/documents/{}/download/", base_url, id)).send().await?;
+    Ok(response.error_for_status()?.bytes().await?.to_vec())
+}
+
+pub async fn delete_pages(client: &Client, base_url: &str, id: u32, pages: &[u32]) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let body = serde_json::json!({"documents": [id], "method": "delete_pages", "parameters": {"pages": pages}});
+    let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
+    if let Err(e) = response.error_for_status_ref() {
+        return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
+    }
+    Ok(())
+}
+
 pub fn parse_document_response(json: &str) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
     let data: Result<Response<Document>, _> = serde_json::from_str(json);
     match data {
