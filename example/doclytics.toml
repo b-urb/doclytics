@@ -1,0 +1,29 @@
+# doclytics config file. Keys are the environment variable names in lower case.
+# Read from $DOCLYTICS_CONFIG, else ./doclytics.toml when present.
+# An environment variable that is set overrides the key here.
+# Commented keys show their default.
+
+paperless_base_url = "http://paperless:8000"
+paperless_token = "REPLACE_ME"
+# paperless_filter = "NOT tagged=true"
+
+# llm_base_url = "https://openrouter.ai/api/v1"
+# llm_api_key = "sk-or-..."
+# llm_model = "openai/gpt-4o-mini"
+# doclytics_zdr = false
+
+# ollama_host = "localhost"
+# ollama_port = 11434
+# ollama_secure_endpoint = false
+# ollama_model = "llama2:13b"
+
+# language = "EN"
+# base_prompt = "Please extract metadata from the provided document and return it in JSON format. ..."
+# log_level = "info"
+# mode = 0
+# doclytics_tags = 1
+# doclytics_doctype = 1
+# doclytics_correspondent = 1
+
+# doclytics_webhook_token = "REPLACE_ME"
+# doclytics_port = 3000

@@ -5,6 +5,7 @@ mod paperless_defaultfields;
 mod util;
 mod error;
 mod server;
+mod config;
 
 use reqwest::{Client};
 use std::result::Result;
@@ -14,7 +15,6 @@ use std::result::Result;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
-use std::env;
 use crate::llm_api::{ensure_model_available, generate_response, LlmClient, LlmConfig};
 use crate::paperless::{get_data_from_paperless, get_document, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
@@ -97,7 +97,7 @@ fn init_paperless_client(token: &str) -> Client {
 
 // Refactor the main process into a function for better readability
 fn prompt_and_mode() -> (String, Mode) {
-    let language = env::var("LANGUAGE").unwrap_or_else(|_| "EN".to_string()).to_uppercase();
+    let language = config::var("LANGUAGE").unwrap_or_else(|| "EN".to_string()).to_uppercase();
     let base_prompt;
 
     match language.as_ref() {
@@ -125,9 +125,9 @@ fn prompt_and_mode() -> (String, Mode) {
           delimiting the json object ".to_string()
     };
 
-    let prompt_base = env::var("BASE_PROMPT").unwrap_or_else(|_| base_prompt.to_string());
+    let prompt_base = config::var("BASE_PROMPT").unwrap_or_else(|| base_prompt.to_string());
 
-    let mode_env = env::var("MODE").unwrap_or_else(|_| "0".to_string());
+    let mode_env = config::var("MODE").unwrap_or_else(|| "0".to_string());
     let mode_int = mode_env.parse::<i32>().unwrap_or(0);
     (prompt_base, Mode::from_int(mode_int))
 }
@@ -248,13 +248,17 @@ async fn generate_response_and_extract_data(llm: &LlmClient, model: &str, prompt
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(e) = config::load() {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
     logger::init(); // Initializes the global logger
     slog_scope::info!("Application started, version: {}", env!("CARGO_PKG_VERSION"));
-    let token = env::var("PAPERLESS_TOKEN").expect("PAPERLESS_TOKEN is not set in .env file");
-    let base_url = env::var("PAPERLESS_BASE_URL").expect("PAPERLESS_BASE_URL is not set in .env file");
+    let token = config::var("PAPERLESS_TOKEN").expect("PAPERLESS_TOKEN is not set");
+    let base_url = config::var("PAPERLESS_BASE_URL").expect("PAPERLESS_BASE_URL is not set");
     let client = init_paperless_client(&token);
 
-    let llm_config = LlmConfig::from_vars(|k| env::var(k).ok()).unwrap_or_else(|e| panic!("{}", e));
+    let llm_config = LlmConfig::from_vars(config::var).unwrap_or_else(|e| panic!("{}", e));
     slog_scope::info!("Using LLM {} at {} (zero data retention: {})", llm_config.model, llm_config.base_url, llm_config.zdr);
     if llm_config.zdr && !llm_config.base_url.contains("openrouter.ai") {
         slog_scope::warn!("DOCLYTICS_ZDR is only enforced by OpenRouter; {} ignores or rejects it", llm_config.base_url);
@@ -266,12 +270,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let default_filter = env::var("PAPERLESS_FILTER").unwrap_or_else(|_| "NOT tagged=true".to_string());
+    let default_filter = config::var("PAPERLESS_FILTER").unwrap_or_else(|| "NOT tagged=true".to_string());
 
-    let Some(token) = env::var("DOCLYTICS_WEBHOOK_TOKEN").ok().filter(|t| !t.is_empty()) else {
+    let Some(token) = config::var("DOCLYTICS_WEBHOOK_TOKEN").filter(|t| !t.is_empty()) else {
         return process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await;
     };
-    let port: u16 = env::var("DOCLYTICS_PORT").unwrap_or_else(|_| "3000".to_string()).parse()?;
+    let port: u16 = config::var("DOCLYTICS_PORT").unwrap_or_else(|| "3000".to_string()).parse()?;
     let (queue, mut queued) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     slog_scope::info!("Webhook server listening on port {}", port);
@@ -328,7 +332,7 @@ fn extract_json_object(input: &str) -> Result<String, String> {
 }
 
 fn create_mode_from_env(env_key: &str) -> Mode {
-    let mode_env = env::var(env_key).unwrap_or_else(|_| "1".to_string());
+    let mode_env = config::var(env_key).unwrap_or_else(|| "1".to_string());
     let mode_int = mode_env.parse::<i32>().unwrap_or(1);
     Mode::from_int(mode_int)
 }

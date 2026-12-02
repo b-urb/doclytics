@@ -4,7 +4,6 @@ use slog_async;
 use slog_term;
 use slog_scope;
 use slog_stdlog;
-use std::env;
 use std::sync::Mutex;
 
 lazy_static! {
@@ -21,7 +20,7 @@ lazy_static! {
 }
 
 fn get_log_level() -> Level {
-    match env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()).to_lowercase().as_ref() {
+    match crate::config::var("LOG_LEVEL").unwrap_or_else(|| "info".to_string()).to_lowercase().as_ref() {
         "trace" => Level::Trace,
         "debug" => Level::Debug,
         "info" => Level::Info,

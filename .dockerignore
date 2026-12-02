@@ -35,3 +35,4 @@ vendor/
 # Ignore sensitive files
 secrets.yml
 config/credentials.yml.enc
+doclytics.toml
