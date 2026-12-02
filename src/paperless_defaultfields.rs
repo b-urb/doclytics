@@ -44,7 +44,7 @@ pub async fn extract_default_fields(llm: &LlmClient, model: &str, prompt_base: &
                             slog_scope::debug!("Extracted JSON Object: {}", json_str);
 
                             match serde_json::from_str(&json_str) {
-                                Ok(json) => update_document_default_fields(client, document.id, &fields, json, base_url, field_type, mode).await,
+                                Ok(json) => update_document_default_fields(client, document, &fields, json, base_url, field_type, mode).await,
                                 Err(e) => {
                                     slog_scope::error!("Error parsing llm response json {}", e.to_string());
                                     slog_scope::debug!("JSON String was: {}", & json_str);

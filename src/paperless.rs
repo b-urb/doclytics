@@ -16,7 +16,7 @@ pub enum PaperlessDefaultFieldType {
 }
 
 impl PaperlessDefaultFieldType {
-    fn to_string(self) -> &'static str {
+    pub fn to_string(self) -> &'static str {
         match self {
             PaperlessDefaultFieldType::Tag => "tags",
             PaperlessDefaultFieldType::DocumentType => "document_types",
@@ -222,7 +222,7 @@ pub async fn get_default_fields(
 }
 pub async fn update_document_fields(
     client: &Client,
-    document_id: u32,
+    document: &Document,
     fields: &Vec<Field>,
     metadata: &HashMap<String, Option<Value>>,
     base_url: &str,
@@ -280,7 +280,7 @@ pub async fn update_document_fields(
 
     let mut payload = serde_json::Map::new();
 
-    payload.insert("custom_fields".to_string(), serde_json::json!(custom_fields));
+    payload.insert("custom_fields".to_string(), serde_json::json!(merge_custom_fields(&document.custom_fields, custom_fields)));
     if let Some(value) = metadata.get("title").and_then(|v| v.as_ref().and_then(|v| v.as_str())) {
         payload.insert("title".to_string(), serde_json::json!(value));
     }
@@ -288,6 +288,7 @@ pub async fn update_document_fields(
         slog_scope::warn!("{}", "payload is empty, not updating fields");
         return Err(Box::new(fmt::Error::default())); // Use a standard library error type like fmt::Error.
     }
+    let document_id = document.id;
     let url = format!("{}/api/documents/{}/", base_url, document_id);
     slog_scope::info!("Updating document with ID: {}", document_id);
     slog_scope::debug!("Request Payload: {}", map_to_string(&payload));
@@ -316,7 +317,7 @@ pub async fn update_document_fields(
 /// 
 pub async fn update_document_default_fields(
     client: &Client,
-    document_id: u32,
+    document: &Document,
     fields: &Vec<DefaultField>,
     data: Vec<String>,
     base_url: &str,
@@ -328,8 +329,7 @@ pub async fn update_document_default_fields(
     for value in data {
 
         if let Some(field) = fields.iter().find(|&f| normalize_string(&*f.name) == normalize_string(&*value)) {
-            let default_field_id = field.id;
-            default_field_ids.push(default_field_id);
+            default_field_ids.extend(field.id);
         } else {
             if matches!(mode, Mode::Create) {
                 slog_scope::info!("Creating {}: {}", endpoint.to_string(), value);
@@ -342,7 +342,7 @@ pub async fn update_document_default_fields(
                 match create_default_field(client, &create_field, base_url, endpoint).await
                 {
                     Ok(new_field) => {
-                        default_field_ids.push(new_field.id)
+                        default_field_ids.extend(new_field.id)
                     }
                     Err(e) => {
                         slog_scope::error!("Error: {} creating custom field: {}, skipping...",e, value)
@@ -352,26 +352,17 @@ pub async fn update_document_default_fields(
         }
     }
 
-    let mut payload = serde_json::Map::new();
-    payload.insert(endpoint.to_string().to_string(), serde_json::json!(default_field_ids));
-
-    if payload.is_empty() {
-        slog_scope::warn!("{}", "payload is empty, not updating fields");
-        return None
-    }
-    let url = format!("{}/api/documents/{}/", base_url, document_id);
-    slog_scope::info!("Updating document with ID: {}", document_id);
+    let Some(payload) = default_field_payload(endpoint, document, default_field_ids) else {
+        slog_scope::warn!("No {} matched, not updating document {}", endpoint.to_string(), document.id);
+        return None;
+    };
+    let url = format!("{}/api/documents/{}/", base_url, document.id);
+    slog_scope::info!("Updating document with ID: {}", document.id);
     slog_scope::debug!("Request Payload: {}", map_to_string(&payload));
 
-    for (key, value) in &payload {
-        slog_scope::debug!("{}: {}", key, value);
-    }
-    let res = client.patch(&url).json(&payload).send().await;
-    let response_result = res;
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await;
-            slog_scope::info!("Document with ID: {} successfully updated", document_id);
+    match client.patch(&url).json(&payload).send().await.and_then(|r| r.error_for_status()) {
+        Ok(_) => {
+            slog_scope::info!("Document with ID: {} successfully updated", document.id);
             None
         }
         Err(e) => {
@@ -379,6 +370,32 @@ pub async fn update_document_default_fields(
             Some(Box::new(e))
         }
     }
+}
+
+/// Tags are merged into the document's tags; document type and correspondent take the first id.
+fn default_field_payload(endpoint: PaperlessDefaultFieldType, document: &Document, ids: Vec<u32>) -> Option<Map<String, Value>> {
+    let first = *ids.first()?;
+    let (key, value) = match endpoint {
+        PaperlessDefaultFieldType::Tag => {
+            let mut tags = document.tags.clone();
+            for id in ids {
+                if !tags.contains(&id) {
+                    tags.push(id);
+                }
+            }
+            ("tags", serde_json::json!(tags))
+        }
+        PaperlessDefaultFieldType::DocumentType => ("document_type", serde_json::json!(first)),
+        PaperlessDefaultFieldType::Correspondent => ("correspondent", serde_json::json!(first)),
+    };
+    Some(Map::from_iter([(key.to_string(), value)]))
+}
+
+/// Keeps the document's existing custom fields; a field in `new` replaces the existing one with the same id.
+fn merge_custom_fields(existing: &[CustomField], new: Vec<CustomField>) -> Vec<CustomField> {
+    let mut merged: Vec<CustomField> = existing.iter().filter(|e| !new.iter().any(|n| n.field == e.field)).cloned().collect();
+    merged.extend(new);
+    merged
 }
 
 fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> CustomField {
@@ -472,3 +489,54 @@ fn map_to_string(map: &Map<String, Value>) -> String {
         .join(", ")
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(tags: Vec<u32>, custom_fields: Value) -> Document {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "correspondent": 9, "document_type": 8, "storage_path": null, "title": "t",
+            "content": "", "created": "", "created_date": null, "modified": "", "added": "",
+            "archive_serial_number": null, "original_file_name": null, "archived_file_name": null,
+            "owner": null, "notes": [], "tags": tags, "user_can_change": true,
+            "custom_fields": custom_fields
+        })).unwrap()
+    }
+
+    #[test]
+    fn tags_are_merged_into_existing_tags() {
+        let d = doc(vec![1, 2], serde_json::json!([]));
+        let p = default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![2, 3, 3]).unwrap();
+        assert_eq!(Value::Object(p), serde_json::json!({"tags": [1, 2, 3]}));
+    }
+
+    #[test]
+    fn document_type_and_correspondent_use_singular_fields_with_one_id() {
+        let d = doc(vec![], serde_json::json!([]));
+        let p = default_field_payload(PaperlessDefaultFieldType::DocumentType, &d, vec![5, 6]).unwrap();
+        assert_eq!(Value::Object(p), serde_json::json!({"document_type": 5}));
+        let p = default_field_payload(PaperlessDefaultFieldType::Correspondent, &d, vec![7]).unwrap();
+        assert_eq!(Value::Object(p), serde_json::json!({"correspondent": 7}));
+    }
+
+    #[test]
+    fn no_match_sends_no_update() {
+        let d = doc(vec![1], serde_json::json!([]));
+        assert!(default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![]).is_none());
+        assert!(default_field_payload(PaperlessDefaultFieldType::Correspondent, &d, vec![]).is_none());
+    }
+
+    #[test]
+    fn existing_custom_fields_are_kept() {
+        let d = doc(vec![], serde_json::json!([{"field": 1, "value": "keep"}, {"field": 2, "value": "old"}]));
+        let new = vec![
+            CustomField { field: 2, value: Some(serde_json::json!("new")) },
+            CustomField { field: 3, value: Some(serde_json::json!(true)) },
+        ];
+        assert_eq!(
+            serde_json::json!(merge_custom_fields(&d.custom_fields, new)),
+            serde_json::json!([{"field": 1, "value": "keep"}, {"field": 2, "value": "new"}, {"field": 3, "value": true}])
+        );
+    }
+}
