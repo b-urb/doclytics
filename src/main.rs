@@ -53,7 +53,6 @@ struct Response<T> {
     count: u32,
     next: Option<String>,
     previous: Option<String>,
-    all: Vec<u32>,
     results: Vec<T>,
 }
 
