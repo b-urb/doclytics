@@ -73,6 +73,8 @@ The application requires setting environment variables for its configuration. Be
 | `DOCLYTICS_CORRESPONDENT` | `doclytics_correspondent` | No      | 1                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
 | `DOCLYTICS_WEBHOOK_TOKEN` | `doclytics_webhook_token` | No      | None                                         | Shared secret for the webhook server. Set it to run doclytics as a server, see [Webhook mode](#webhook-mode). Unset: doclytics processes pending documents once and exits. |
 | `DOCLYTICS_PORT`          | `doclytics_port` | No      | 3000                                         | Port of the webhook server.                                                                                                                                                                                                                                                                                                                                                                           |
+| `DOCLYTICS_REMOVE_BLANK_PAGES` | `doclytics_remove_blank_pages` | No | "false" | `true`: delete blank pages from each processed document. `dry-run`: only log which pages would go. See [Blank page removal](#blank-page-removal). |
+| `DOCLYTICS_BLANK_PAGE_THRESHOLD` | `doclytics_blank_page_threshold` | No | 10 | A page with fewer non-whitespace characters than this counts as blank. |
 | `DOCLYTICS_CONFIG`        | —       | No      | `./doclytics.toml` if present                | Path of the optional [config file](#config-file). Set but unreadable: doclytics exits with code 1. Empty counts as unset. |
 
 
@@ -101,6 +103,24 @@ services:
     volumes:
       - ./doclytics.toml:/config/doclytics.toml:ro
 ```
+
+## Blank page removal
+
+Off by default. With `DOCLYTICS_REMOVE_BLANK_PAGES=true`, doclytics checks every document it processes, after writing its metadata:
+
+1. It downloads the archived (OCR) PDF (`/api/documents/{id}/download/`) and reads the text of each page.
+2. A page with fewer non-whitespace characters than `DOCLYTICS_BLANK_PAGE_THRESHOLD` (default 10) counts as blank.
+3. It deletes the blank pages with paperless's `bulk_edit` method `delete_pages`. Paperless then rewrites the original file and runs OCR again.
+
+Safeguards:
+
+* Start with `DOCLYTICS_REMOVE_BLANK_PAGES=dry-run`: the log lists `Document <id>: would remove blank pages [..] of <n> (dry run)` and nothing changes.
+* A single-page document is never changed. If every page looks blank, doclytics removes nothing and logs a warning, since that usually means OCR found no text rather than that the document is empty.
+* Only documents whose original is a PDF and that have an archived version are checked. Images, office files and documents without an archive are skipped.
+* If the archived PDF's page count differs from paperless's `page_count` (paperless is still reprocessing an earlier deletion), the document is skipped.
+* Errors are logged and the document is left as it is.
+
+Limits: deletion changes the original file and cannot be undone in paperless. A page with only a photo, drawing or signature and no recognised text counts as blank: run dry-run first, and leave the flag off if your library has such pages. The paperless token needs change permission on the document.
 
 ## LLM providers
 

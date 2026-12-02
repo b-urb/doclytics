@@ -21,4 +21,5 @@ lazy_static = "1.4"
 chrono = "0.4.38"
 axum = "0.8"
 toml = "1"
+lopdf = { version = "0.47.0", default-features = false }
 

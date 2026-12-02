@@ -27,3 +27,6 @@ paperless_token = "REPLACE_ME"
 
 # doclytics_webhook_token = "REPLACE_ME"
 # doclytics_port = 3000
+
+# doclytics_remove_blank_pages = false
+# doclytics_blank_page_threshold = 10
