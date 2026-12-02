@@ -7,6 +7,7 @@ mod error;
 mod server;
 mod config;
 mod blank_pages;
+mod split;
 
 use reqwest::{Client};
 use std::result::Result;
@@ -194,8 +195,12 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
     let doctype_mode = create_mode_from_env("DOCLYTICS_DOCTYPE");
     let correspondent_mode = create_mode_from_env("DOCLYTICS_CORRESPONDENT");
     let blank_config = blank_pages::Config::from_vars(config::var)?;
+    let split_config = split::Config::from_vars(config::var)?;
 
     Ok(for document in documents {
+        if split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
+            continue;
+        }
         slog_scope::trace!("Document Content: {}", document.content);
         slog_scope::info!("Generate Response with LLM {}", model);
         slog_scope::debug!("with Prompt: {}", prompt_base);
@@ -275,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    if let Err(e) = blank_pages::Config::from_vars(config::var) {
+    if let Err(e) = blank_pages::Config::from_vars(config::var).and(split::Config::from_vars(config::var)) {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }

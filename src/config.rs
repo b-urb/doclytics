@@ -10,6 +10,7 @@ pub const KEYS: &[&str] = &[
     "DOCLYTICS_TAGS", "DOCLYTICS_DOCTYPE", "DOCLYTICS_CORRESPONDENT", "DOCLYTICS_ZDR",
     "DOCLYTICS_WEBHOOK_TOKEN", "DOCLYTICS_PORT",
     "DOCLYTICS_REMOVE_BLANK_PAGES", "DOCLYTICS_BLANK_PAGE_THRESHOLD",
+    "DOCLYTICS_SPLIT_DOCUMENTS", "DOCLYTICS_SPLIT_DELETE_ORIGINAL",
 ];
 
 static FILE: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -41,6 +42,22 @@ pub fn parse(text: &str) -> Result<HashMap<String, String>, String> {
         };
         Ok((name, value))
     }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Off,
+    DryRun,
+    On,
+}
+
+pub fn action(var: impl Fn(&str) -> Option<String>, key: &str) -> Result<Action, String> {
+    match var(key).map(|v| v.trim().to_lowercase()).as_deref() {
+        None | Some("false" | "0" | "no" | "") => Ok(Action::Off),
+        Some("true" | "1" | "yes") => Ok(Action::On),
+        Some("dry-run") => Ok(Action::DryRun),
+        Some(v) => Err(format!("{} must be true, false or dry-run, got {:?}", key, v)),
+    }
 }
 
 pub fn var(key: &str) -> Option<String> {

@@ -75,6 +75,8 @@ The application requires setting environment variables for its configuration. Be
 | `DOCLYTICS_PORT`          | `doclytics_port` | No      | 3000                                         | Port of the webhook server.                                                                                                                                                                                                                                                                                                                                                                           |
 | `DOCLYTICS_REMOVE_BLANK_PAGES` | `doclytics_remove_blank_pages` | No | "false" | `true`: delete blank pages from each processed document. `dry-run`: only log which pages would go. See [Blank page removal](#blank-page-removal). |
 | `DOCLYTICS_BLANK_PAGE_THRESHOLD` | `doclytics_blank_page_threshold` | No | 10 | A page with fewer non-whitespace characters than this counts as blank. |
+| `DOCLYTICS_SPLIT_DOCUMENTS` | `doclytics_split_documents` | No | "false" | `true`: let the LLM find separate documents in one scan and split it. `dry-run`: only log the split. See [Splitting multi-document scans](#splitting-multi-document-scans). |
+| `DOCLYTICS_SPLIT_DELETE_ORIGINAL` | `doclytics_split_delete_original` | No | "false" | `true`: paperless deletes the original after the split documents are consumed. `false`: the original is kept. |
 | `DOCLYTICS_CONFIG`        | —       | No      | `./doclytics.toml` if present                | Path of the optional [config file](#config-file). Set but unreadable: doclytics exits with code 1. Empty counts as unset. |
 
 
@@ -122,6 +124,26 @@ Safeguards:
 * Errors are logged and the document is left as it is.
 
 Limits: deletion changes the original file and cannot be undone in paperless. A page with only a photo, drawing or signature and no recognised text counts as blank: run dry-run first, and leave the flag off if your library has such pages. The paperless token needs change permission on the document. Tested with paperless-ngx 2.20; it needs a version with the `delete_pages` bulk edit method and the `page_count` field.
+
+## Splitting multi-document scans
+
+Off by default. With `DOCLYTICS_SPLIT_DOCUMENTS=true`, doclytics checks every document with at least two pages before it extracts metadata:
+
+1. It reads the text of each page from the archived (OCR) PDF, with the same checks as [blank page removal](#blank-page-removal).
+2. It sends the first 1500 characters of each page to the LLM, which answers with page groups as JSON, for example `[[1,2],[3]]`.
+3. The answer must name every page exactly once, in order, with each group a run of consecutive pages. Anything else is logged as an invalid answer and the document is left unchanged.
+4. A single group leaves the document untouched and processed as usual. Two or more groups are split with paperless's `bulk_edit` method `split`.
+
+After a split request doclytics marks the original as `tagged` and does nothing else with it. Paperless consumes the split documents as new documents named `<title> (split n)`. They carry the original's tags and custom fields from before the split, so doclytics processes them like any new document: through the webhook, or on the next run.
+
+Safeguards:
+
+* Start with `DOCLYTICS_SPLIT_DOCUMENTS=dry-run`: the log lists `Document <id>: would split into pages 1-2,3 (dry run)` and nothing changes.
+* Documents with more than 30 pages are skipped. That caps the prompt at about 45,000 characters (about 12,000 tokens), which is still more than a model with a 4k context (such as the default `llama2:13b`) can read. Give it a model with a larger context, or raise Ollama's `num_ctx`, before turning this on for long scans.
+* The original is kept unless `DOCLYTICS_SPLIT_DELETE_ORIGINAL=true`. Paperless then deletes it once the split documents are consumed.
+* Errors are logged and the document is left as it is. Paperless queues the split, so a failure there shows up only in paperless's own log.
+
+Limits: the split is only as good as the LLM's reading of the page text. A cover letter with its enclosures may come back as two documents. Run dry-run on a batch before turning it on. The paperless token needs the add-document permission, and with `DOCLYTICS_SPLIT_DELETE_ORIGINAL=true` it also needs delete permission and must own the document. Written against the paperless-ngx 2.20 API.
 
 ## LLM providers
 

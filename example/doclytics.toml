@@ -30,3 +30,6 @@ paperless_token = "REPLACE_ME"
 
 # doclytics_remove_blank_pages = false
 # doclytics_blank_page_threshold = 10
+
+# doclytics_split_documents = false
+# doclytics_split_delete_original = false
