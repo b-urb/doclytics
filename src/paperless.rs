@@ -164,7 +164,7 @@ pub async fn query_custom_fields(
 ) -> Result<Vec<Field>, Box<dyn std::error::Error>> {
     slog_scope::info!("Fetching custom fields from paperless at {}", base_url);
     let res = client
-        .get(format!("{}/api/custom_fields/", base_url))
+        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("page_size", "100000")])?)
         .send()
         .await?;
 
@@ -281,10 +281,16 @@ pub async fn update_document_fields(
         } else {
             if matches!(mode, Mode::Create) {
                 // `fields` is read once per run: a field created for an earlier document is only in paperless.
-                let current = query_custom_fields(client, base_url).await.unwrap_or_default();
-                if let Some(field) = current.iter().find(|f| f.name == *key) {
-                    custom_fields.push(convert_field_to_custom_field(&text_value(value), field));
-                    continue;
+                match find_custom_field(client, base_url, key).await {
+                    Ok(Some(field)) => {
+                        custom_fields.push(convert_field_to_custom_field(value, &field));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        slog_scope::error!("Error looking up custom field {}: {}, skipping...", key, e);
+                        continue;
+                    }
                 }
                 slog_scope::info!("Creating field: {}", key);
                 let create_field = CreateField {
@@ -295,7 +301,7 @@ pub async fn update_document_fields(
                 match create_custom_field(client, &create_field, base_url).await
                 {
                     Ok(new_field) => {
-                        let custom_field = convert_field_to_custom_field(&text_value(value), &new_field);
+                        let custom_field = convert_field_to_custom_field(value, &new_field);
                         custom_fields.push(custom_field)
                     }
                     Err(e) => {
@@ -436,11 +442,23 @@ fn text_value(value: &Option<Value>) -> Option<Value> {
 }
 
 fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> CustomField {
-    let custom_field = CustomField {
-        field: field.id.clone(),
-        value: value.as_ref().cloned(),
+    let value = match field.data_type.as_str() {
+        "string" | "longtext" => text_value(value),
+        _ => value.as_ref().cloned(),
     };
-    custom_field
+    CustomField { field: field.id, value }
+}
+
+async fn find_custom_field(client: &Client, base_url: &str, name: &str) -> Result<Option<Field>, Box<dyn std::error::Error>> {
+    let body = client
+        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("name__iexact", name)])?)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let data: Response<Field> = serde_json::from_str(&body)?;
+    Ok(data.results.into_iter().next())
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -551,6 +569,14 @@ mod tests {
         assert_eq!(text_value(&Some(serde_json::json!("a"))), Some(serde_json::json!("a")));
         assert_eq!(text_value(&Some(Value::Null)), None);
         assert_eq!(text_value(&None), None);
+    }
+
+    #[test]
+    fn values_follow_the_field_type() {
+        let field = |t: &str| Field { id: 1, name: "x".into(), data_type: t.into() };
+        let list = Some(serde_json::json!([12]));
+        assert_eq!(convert_field_to_custom_field(&list, &field("longtext")).value, Some(serde_json::json!("[12]")));
+        assert_eq!(convert_field_to_custom_field(&list, &field("documentlink")).value, list);
     }
 
     #[test]
