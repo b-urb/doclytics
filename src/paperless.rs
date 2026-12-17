@@ -273,11 +273,11 @@ pub async fn update_document_fields(
     let mut entries: Vec<_> = metadata.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (key, value) in entries {
-        if key == "title" || same_name(key, "tagged") {
+        if key == "title" || key.eq_ignore_ascii_case("tagged") {
             continue;
         }
 
-        if let Some(field) = fields.iter().find(|f| f.name == *key).or_else(|| fields.iter().find(|f| same_name(&f.name, key))) {
+        if let Some(field) = fields.iter().find(|f| f.name == *key) {
             let custom_field = convert_field_to_custom_field(value, field);
             custom_fields.push(custom_field);
         } else {
@@ -298,8 +298,11 @@ pub async fn update_document_fields(
                 let create = |data_type: &str| CreateField { name: key.clone(), data_type: data_type.to_string(), default_value: None };
                 // longtext has no length limit; older paperless versions only know string.
                 let created = match create_custom_field(client, &create("longtext"), base_url).await {
-                    Ok(field) => Ok(field),
-                    Err(_) => create_custom_field(client, &create("string"), base_url).await,
+                    Err(e) if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::BAD_REQUEST) => {
+                        slog_scope::warn!("Creating {} as longtext failed ({}), trying string", key, e);
+                        create_custom_field(client, &create("string"), base_url).await
+                    }
+                    other => other,
                 };
                 match created
                 {
@@ -438,10 +441,6 @@ fn merge_custom_fields(existing: &[CustomField], new: Vec<CustomField>) -> Vec<C
     merged
 }
 
-fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
 /// A value for a text field doclytics created: the LLM may answer with a number or a list.
 fn text_value(value: &Option<Value>) -> Option<Value> {
     value.as_ref().filter(|v| !v.is_null()).map(|v| match v {
@@ -452,7 +451,9 @@ fn text_value(value: &Option<Value>) -> Option<Value> {
 
 fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> CustomField {
     let value = match field.data_type.as_str() {
-        "string" | "longtext" => text_value(value),
+        "longtext" => text_value(value),
+        // paperless rejects a string field value over 128 characters, and with it the whole update.
+        "string" => text_value(value).map(|v| Value::String(v.as_str().unwrap_or_default().chars().take(128).collect())),
         _ => value.as_ref().cloned(),
     };
     CustomField { field: field.id, value }
@@ -460,14 +461,14 @@ fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> Custom
 
 async fn find_custom_field(client: &Client, base_url: &str, name: &str) -> Result<Option<Field>, Box<dyn std::error::Error>> {
     let body = client
-        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("name__iexact", name)])?)
+        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("name__iexact", name), ("page_size", "100000")])?)
         .send()
         .await?
         .error_for_status()?
         .text()
         .await?;
     let data: Response<Field> = serde_json::from_str(&body)?;
-    Ok(data.results.into_iter().find(|f| same_name(&f.name, name)))
+    Ok(data.results.into_iter().find(|f| f.name == name))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -586,11 +587,8 @@ mod tests {
         let list = Some(serde_json::json!([12]));
         assert_eq!(convert_field_to_custom_field(&list, &field("longtext")).value, Some(serde_json::json!("[12]")));
         assert_eq!(convert_field_to_custom_field(&list, &field("documentlink")).value, list);
-    }
-
-    #[test]
-    fn field_names_match_ignoring_unicode_case() {
-        assert!(same_name("Änderung", "änderung") && same_name("Topic", "topic") && !same_name("topic", "topics"));
+        let long = Some(serde_json::json!("x".repeat(200)));
+        assert_eq!(convert_field_to_custom_field(&long, &field("string")).value.unwrap().as_str().unwrap().len(), 128);
     }
 
     #[test]
