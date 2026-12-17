@@ -78,13 +78,11 @@ pub fn response_content(body: &Value) -> Result<String, String> {
     if let Some(err) = body.get("error") {
         return Err(format!("LLM provider error: {}", err));
     }
-    let content = body.pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("LLM response has no message content: {}", body))?;
-    if content.trim().is_empty() && body.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
+    let content = body.pointer("/choices/0/message/content").and_then(Value::as_str);
+    if content.map_or(true, |c| c.trim().is_empty()) && body.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
         return Err("LLM hit its token limit before answering; a thinking model may need LLM_REASONING_EFFORT=none".to_string());
     }
-    Ok(content.to_string())
+    content.map(str::to_string).ok_or_else(|| format!("LLM response has no message content: {}", body))
 }
 
 pub fn check_model(body: &Value, model: &str) -> Result<(), String> {
@@ -191,6 +189,7 @@ mod tests {
         assert!(response_content(&json!({"error": {"code": 404}})).is_err());
         assert!(response_content(&json!({"choices": [{"message": {"content": null}}]})).is_err());
         assert!(response_content(&json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})).unwrap_err().contains("LLM_REASONING_EFFORT"));
+        assert!(response_content(&json!({"choices": [{"message": {"content": null}, "finish_reason": "length"}]})).unwrap_err().contains("LLM_REASONING_EFFORT"));
         assert_eq!(response_content(&json!({"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]})).unwrap(), "");
     }
 }

@@ -280,16 +280,22 @@ pub async fn update_document_fields(
             custom_fields.push(custom_field);
         } else {
             if matches!(mode, Mode::Create) {
+                // `fields` is read once per run: a field created for an earlier document is only in paperless.
+                let current = query_custom_fields(client, base_url).await.unwrap_or_default();
+                if let Some(field) = current.iter().find(|f| f.name == *key) {
+                    custom_fields.push(convert_field_to_custom_field(&text_value(value), field));
+                    continue;
+                }
                 slog_scope::info!("Creating field: {}", key);
                 let create_field = CreateField {
                     name: key.clone(),
-                    data_type: "string".to_string(),
+                    data_type: "longtext".to_string(),
                     default_value: None,
                 };
                 match create_custom_field(client, &create_field, base_url).await
                 {
                     Ok(new_field) => {
-                        let custom_field = convert_field_to_custom_field(value, &new_field);
+                        let custom_field = convert_field_to_custom_field(&text_value(value), &new_field);
                         custom_fields.push(custom_field)
                     }
                     Err(e) => {
@@ -421,6 +427,14 @@ fn merge_custom_fields(existing: &[CustomField], new: Vec<CustomField>) -> Vec<C
     merged
 }
 
+/// A value for a text field doclytics created: the LLM may answer with a number or a list.
+fn text_value(value: &Option<Value>) -> Option<Value> {
+    value.as_ref().filter(|v| !v.is_null()).map(|v| match v {
+        Value::String(_) => v.clone(),
+        other => Value::String(other.to_string()),
+    })
+}
+
 fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> CustomField {
     let custom_field = CustomField {
         field: field.id.clone(),
@@ -529,6 +543,14 @@ mod tests {
         let json = r#"{"count":1,"next":null,"previous":null,"results":[{"id":1,"name":"tagged","data_type":"boolean","extra_data":{"select_options":[],"default_currency":null},"document_count":63}]}"#;
         let data: Response<Field> = serde_json::from_str(json).unwrap();
         assert_eq!(data.results[0].name, "tagged");
+    }
+
+    #[test]
+    fn values_for_created_text_fields_are_strings() {
+        assert_eq!(text_value(&Some(serde_json::json!(2))), Some(serde_json::json!("2")));
+        assert_eq!(text_value(&Some(serde_json::json!("a"))), Some(serde_json::json!("a")));
+        assert_eq!(text_value(&Some(Value::Null)), None);
+        assert_eq!(text_value(&None), None);
     }
 
     #[test]
