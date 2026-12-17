@@ -270,12 +270,14 @@ pub async fn update_document_fields(
     // Add this tagged_field to your custom_fields collection or use it as needed.
     custom_fields.push(tagged_field);
 
-    for (key, value) in metadata {
-        if key == "title" || key.eq_ignore_ascii_case("tagged") {
+    let mut entries: Vec<_> = metadata.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, value) in entries {
+        if key == "title" || same_name(key, "tagged") {
             continue;
         }
 
-        if let Some(field) = fields.iter().find(|&f| f.name.eq_ignore_ascii_case(key)) {
+        if let Some(field) = fields.iter().find(|f| f.name == *key).or_else(|| fields.iter().find(|f| same_name(&f.name, key))) {
             let custom_field = convert_field_to_custom_field(value, field);
             custom_fields.push(custom_field);
         } else {
@@ -293,12 +295,13 @@ pub async fn update_document_fields(
                     }
                 }
                 slog_scope::info!("Creating field: {}", key);
-                let create_field = CreateField {
-                    name: key.clone(),
-                    data_type: "longtext".to_string(),
-                    default_value: None,
+                let create = |data_type: &str| CreateField { name: key.clone(), data_type: data_type.to_string(), default_value: None };
+                // longtext has no length limit; older paperless versions only know string.
+                let created = match create_custom_field(client, &create("longtext"), base_url).await {
+                    Ok(field) => Ok(field),
+                    Err(_) => create_custom_field(client, &create("string"), base_url).await,
                 };
-                match create_custom_field(client, &create_field, base_url).await
+                match created
                 {
                     Ok(new_field) => {
                         let custom_field = convert_field_to_custom_field(value, &new_field);
@@ -435,6 +438,10 @@ fn merge_custom_fields(existing: &[CustomField], new: Vec<CustomField>) -> Vec<C
     merged
 }
 
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// A value for a text field doclytics created: the LLM may answer with a number or a list.
 fn text_value(value: &Option<Value>) -> Option<Value> {
     value.as_ref().filter(|v| !v.is_null()).map(|v| match v {
@@ -460,7 +467,7 @@ async fn find_custom_field(client: &Client, base_url: &str, name: &str) -> Resul
         .text()
         .await?;
     let data: Response<Field> = serde_json::from_str(&body)?;
-    Ok(data.results.into_iter().find(|f| f.name.eq_ignore_ascii_case(name)))
+    Ok(data.results.into_iter().find(|f| same_name(&f.name, name)))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -579,6 +586,11 @@ mod tests {
         let list = Some(serde_json::json!([12]));
         assert_eq!(convert_field_to_custom_field(&list, &field("longtext")).value, Some(serde_json::json!("[12]")));
         assert_eq!(convert_field_to_custom_field(&list, &field("documentlink")).value, list);
+    }
+
+    #[test]
+    fn field_names_match_ignoring_unicode_case() {
+        assert!(same_name("Änderung", "änderung") && same_name("Topic", "topic") && !same_name("topic", "topics"));
     }
 
     #[test]
