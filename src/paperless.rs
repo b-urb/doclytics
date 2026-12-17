@@ -164,7 +164,7 @@ pub async fn query_custom_fields(
 ) -> Result<Vec<Field>, Box<dyn std::error::Error>> {
     slog_scope::info!("Fetching custom fields from paperless at {}", base_url);
     let res = client
-        .get(format!("{}/api/custom_fields/", base_url))
+        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("page_size", "100000")])?)
         .send()
         .await?;
 
@@ -270,23 +270,41 @@ pub async fn update_document_fields(
     // Add this tagged_field to your custom_fields collection or use it as needed.
     custom_fields.push(tagged_field);
 
-    for (key, value) in metadata {
-        if key == "title" {
+    let mut entries: Vec<_> = metadata.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, value) in entries {
+        if key == "title" || key.eq_ignore_ascii_case("tagged") {
             continue;
         }
 
-        if let Some(field) = fields.iter().find(|&f| f.name == *key) {
+        if let Some(field) = fields.iter().find(|f| f.name == *key) {
             let custom_field = convert_field_to_custom_field(value, field);
             custom_fields.push(custom_field);
         } else {
             if matches!(mode, Mode::Create) {
+                // `fields` is read once per run: a field created for an earlier document is only in paperless.
+                match find_custom_field(client, base_url, key).await {
+                    Ok(Some(field)) => {
+                        custom_fields.push(convert_field_to_custom_field(value, &field));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        slog_scope::error!("Error looking up custom field {}: {}, skipping...", key, e);
+                        continue;
+                    }
+                }
                 slog_scope::info!("Creating field: {}", key);
-                let create_field = CreateField {
-                    name: key.clone(),
-                    data_type: "Text".to_string(),
-                    default_value: None,
+                let create = |data_type: &str| CreateField { name: key.clone(), data_type: data_type.to_string(), default_value: None };
+                // longtext has no length limit; older paperless versions only know string.
+                let created = match create_custom_field(client, &create("longtext"), base_url).await {
+                    Err(e) if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::BAD_REQUEST) => {
+                        slog_scope::warn!("Creating {} as longtext failed ({}), trying string", key, e);
+                        create_custom_field(client, &create("string"), base_url).await
+                    }
+                    other => other,
                 };
-                match create_custom_field(client, &create_field, base_url).await
+                match created
                 {
                     Ok(new_field) => {
                         let custom_field = convert_field_to_custom_field(value, &new_field);
@@ -299,7 +317,9 @@ pub async fn update_document_fields(
             }
         }
     }
-    // Check if tagged_field_id has a value and then proceed.
+    // One entry per field: keys differing only in case resolve to the same field, and `tagged` (first) wins.
+    let mut seen = std::collections::HashSet::new();
+    custom_fields.retain(|c| seen.insert(c.field));
 
     let mut payload = serde_json::Map::new();
 
@@ -421,12 +441,34 @@ fn merge_custom_fields(existing: &[CustomField], new: Vec<CustomField>) -> Vec<C
     merged
 }
 
+/// A value for a text field doclytics created: the LLM may answer with a number or a list.
+fn text_value(value: &Option<Value>) -> Option<Value> {
+    value.as_ref().filter(|v| !v.is_null()).map(|v| match v {
+        Value::String(_) => v.clone(),
+        other => Value::String(other.to_string()),
+    })
+}
+
 fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> CustomField {
-    let custom_field = CustomField {
-        field: field.id.clone(),
-        value: value.as_ref().cloned(),
+    let value = match field.data_type.as_str() {
+        "longtext" => text_value(value),
+        // paperless rejects a string field value over 128 characters, and with it the whole update.
+        "string" => text_value(value).map(|v| Value::String(v.as_str().unwrap_or_default().chars().take(128).collect())),
+        _ => value.as_ref().cloned(),
     };
-    custom_field
+    CustomField { field: field.id, value }
+}
+
+async fn find_custom_field(client: &Client, base_url: &str, name: &str) -> Result<Option<Field>, Box<dyn std::error::Error>> {
+    let body = client
+        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("name__iexact", name), ("page_size", "100000")])?)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let data: Response<Field> = serde_json::from_str(&body)?;
+    Ok(data.results.into_iter().find(|f| f.name == name))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -452,11 +494,8 @@ pub async fn create_custom_field(
         Ok(data) => {
             let body = data.text().await?;
             slog_scope::trace!("{}", body);
-            let field: Result<Response<Field>, _> = serde_json::from_str(&body);
-            match field {
-                Ok(field) => {
-                    Ok(field.results[0].clone()) // TODO: improve
-                }
+            match serde_json::from_str::<Field>(&body) {
+                Ok(field) => Ok(field),
                 Err(e) => {
                     slog_scope::debug!("Creating field response: {}", body);
                     slog_scope::error!("Error parsing response from new field: {}", e);
@@ -532,6 +571,30 @@ mod tests {
         let json = r#"{"count":1,"next":null,"previous":null,"results":[{"id":1,"name":"tagged","data_type":"boolean","extra_data":{"select_options":[],"default_currency":null},"document_count":63}]}"#;
         let data: Response<Field> = serde_json::from_str(json).unwrap();
         assert_eq!(data.results[0].name, "tagged");
+    }
+
+    #[test]
+    fn values_for_created_text_fields_are_strings() {
+        assert_eq!(text_value(&Some(serde_json::json!(2))), Some(serde_json::json!("2")));
+        assert_eq!(text_value(&Some(serde_json::json!("a"))), Some(serde_json::json!("a")));
+        assert_eq!(text_value(&Some(Value::Null)), None);
+        assert_eq!(text_value(&None), None);
+    }
+
+    #[test]
+    fn values_follow_the_field_type() {
+        let field = |t: &str| Field { id: 1, name: "x".into(), data_type: t.into() };
+        let list = Some(serde_json::json!([12]));
+        assert_eq!(convert_field_to_custom_field(&list, &field("longtext")).value, Some(serde_json::json!("[12]")));
+        assert_eq!(convert_field_to_custom_field(&list, &field("documentlink")).value, list);
+        let long = Some(serde_json::json!("x".repeat(200)));
+        assert_eq!(convert_field_to_custom_field(&long, &field("string")).value.unwrap().as_str().unwrap().len(), 128);
+    }
+
+    #[test]
+    fn created_custom_field_is_a_single_object() {
+        let json = r#"{"id":7,"name":"topic","data_type":"string","extra_data":{},"document_count":0}"#;
+        assert_eq!(serde_json::from_str::<Field>(json).unwrap().id, 7);
     }
 
     #[test]
