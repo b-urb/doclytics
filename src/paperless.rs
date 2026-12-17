@@ -271,11 +271,11 @@ pub async fn update_document_fields(
     custom_fields.push(tagged_field);
 
     for (key, value) in metadata {
-        if key == "title" {
+        if key == "title" || key.eq_ignore_ascii_case("tagged") {
             continue;
         }
 
-        if let Some(field) = fields.iter().find(|&f| f.name == *key) {
+        if let Some(field) = fields.iter().find(|&f| f.name.eq_ignore_ascii_case(key)) {
             let custom_field = convert_field_to_custom_field(value, field);
             custom_fields.push(custom_field);
         } else {
@@ -311,7 +311,9 @@ pub async fn update_document_fields(
             }
         }
     }
-    // Check if tagged_field_id has a value and then proceed.
+    // One entry per field: keys differing only in case resolve to the same field, and `tagged` (first) wins.
+    let mut seen = std::collections::HashSet::new();
+    custom_fields.retain(|c| seen.insert(c.field));
 
     let mut payload = serde_json::Map::new();
 
@@ -458,7 +460,7 @@ async fn find_custom_field(client: &Client, base_url: &str, name: &str) -> Resul
         .text()
         .await?;
     let data: Response<Field> = serde_json::from_str(&body)?;
-    Ok(data.results.into_iter().next())
+    Ok(data.results.into_iter().find(|f| f.name.eq_ignore_ascii_case(name)))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
