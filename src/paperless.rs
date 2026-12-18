@@ -34,77 +34,51 @@ pub struct DefaultField {
     matching_algorithm: u8,
 }
 
-pub async fn get_data_from_paperless(
-    client: &Client,
-    url: &str,
-    filter: &str,
-) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    // Read token from environment
-    //Define filter string
-    let filter = filter;
-    slog_scope::info!("Retrieve Documents from paperless at: {}, with query: {}",url, filter);
-    let response = client.get(format!("{}/api/documents/?query={}", url, filter)).send().await?;
+/// Paperless's full-text search cannot read custom fields, so untagged documents are asked for with a field query.
+pub const UNTAGGED_QUERY: (&str, &str) = ("custom_field_query", r#"["NOT",["tagged","exact",true]]"#);
 
-
-    let response_result = response.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("Response from server while fetching documents: {}", body);
-
-            // Remove the "Document content: " prefix
-            let json = body.trim_start_matches("Document content: ");
-            //println!("{}",json);
-            // Parse the JSON string into a generic JSON structure
-            //let value: serde_json::Value = serde_json::from_str(json).unwrap();
-
-            // Print the part of the JSON structure that's causing the error
-            //let error_part = value.pointer("/results/0").unwrap();
-            //println!("Error part: {}", error_part);
-            // Parse the JSON string into the Response struct
-            parse_document_response(json)
-        }
-        Err(e) => {
-            slog_scope::error!("Error while fetching documents from paperless: {}",e);
-            Err(e.into())
-        }
+/// The documents not tagged yet, narrowed by the full-text query `filter` (`PAPERLESS_FILTER`). Before the `tagged` field exists, all of them.
+pub fn documents_url(url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<reqwest::Url, Box<dyn StdError + Send + Sync>> {
+    let mut params: Vec<(&str, &str)> = filter.map(|f| ("query", f)).into_iter().collect();
+    if has_tagged_field {
+        params.push(UNTAGGED_QUERY);
     }
+    Ok(reqwest::Url::parse_with_params(&format!("{}/api/documents/", url), params)?)
 }
 
-pub async fn get_next_data_from_paperless(client: &Client,
-                                          url: &str,
-) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    // Read token from environment
-    //Define filter string
-    slog_scope::info!("Retrieve next page {}", url);
-    let response = client.get(format!("{}", url)).send().await?;
-
-
-    let response_result = response.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("Response from server while fetching documents: {}", body);
-
-            // Remove the "Document content: " prefix
-            let json = body.trim_start_matches("Document content: ");
-            //println!("{}",json);
-            // Parse the JSON string into a generic JSON structure
-            //let value: serde_json::Value = serde_json::from_str(json).unwrap();
-
-            // Print the part of the JSON structure that's causing the error
-            //let error_part = value.pointer("/results/0").unwrap();
-            //println!("Error part: {}", error_part);
-            // Parse the JSON string into the Response struct
-            parse_document_response(json)
-        }
-        Err(e) => {
-            slog_scope::error!("Error while fetching documents from paperless: {}",e);
-            Err(e.into())
+/// Ids of all matching documents, read in full before any is processed: tagging shrinks the default result set, so paging through it while processing would skip documents.
+pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
+    let base = documents_url(url, filter, has_tagged_field)?;
+    slog_scope::info!("Retrieve Documents from paperless at: {}", base);
+    let mut ids = Vec::new();
+    for page in 1.. {
+        let mut page_url = base.clone();
+        page_url.query_pairs_mut().append_pair("fields", "id").append_pair("ordering", "id").append_pair("page_size", "100").append_pair("page", &page.to_string());
+        let read = async {
+            let body: Value = client.get(page_url).send().await?.error_for_status()?.json().await?;
+            let results = body["results"].as_array().ok_or_else(|| format!("document list without results: {}", body))?;
+            let page_ids: Vec<u32> = results.iter().filter_map(|d| d["id"].as_u64()).map(|id| id as u32).collect();
+            Ok::<_, Box<dyn StdError + Send + Sync>>((page_ids, body["next"].is_null()))
+        };
+        match read.await {
+            Ok((page_ids, last)) => {
+                ids.extend(page_ids);
+                if last {
+                    break;
+                }
+            }
+            Err(e) if !ids.is_empty() => {
+                slog_scope::error!("Reading page {} of the document list failed, processing the {} ids read so far: {}", page, ids.len(), e);
+                break;
+            }
+            Err(e) => return Err(e),
         }
     }
+    ids.sort_unstable();
+    ids.dedup();
+    slog_scope::info!("Successfully retrieved {} Documents", ids.len());
+    Ok(ids)
 }
-
 
 pub async fn get_document(
     client: &Client,
@@ -197,25 +171,6 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
             return last;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
-}
-
-pub fn parse_document_response(json: &str) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    let data: Result<Response<Document>, _> = serde_json::from_str(json);
-    match data {
-        Ok(data) => {
-            slog_scope::info!("Successfully retrieved {} Documents", data.results.len());
-            Ok(data)
-        }
-        Err(e) => {
-            let column = e.column();
-            let start = (column as isize - 30).max(0) as usize;
-            let end = (column + 30).min(json.len());
-            slog_scope::error!("Error while creating json of document response from paperless {}", e);
-            slog_scope::error!("Error at column {}: {}", column, &json[start..end]);
-            slog_scope::trace!("Error occured in json {}", &json);
-            Err(e.into()) // Remove the semicolon here
-        }
     }
 }
 
@@ -616,6 +571,15 @@ fn map_to_string(map: &Map<String, Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documents_url_asks_for_untagged_documents_by_default() {
+        let url = documents_url("https://p", None, true).unwrap();
+        assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("custom_field_query".into(), r#"["NOT",["tagged","exact",true]]"#.into())]);
+        assert_eq!(documents_url("https://p", None, false).unwrap().query_pairs().count(), 0);
+        let url = documents_url("https://p", Some("tag:inbox & more"), true).unwrap();
+        assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("query".into(), "tag:inbox & more".into()), ("custom_field_query".into(), r#"["NOT",["tagged","exact",true]]"#.into())]);
+    }
 
     #[test]
     fn task_status_reads_list_and_page() {

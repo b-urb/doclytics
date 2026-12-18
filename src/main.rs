@@ -20,7 +20,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
 use crate::llm_api::{ensure_model_available, generate_response, LlmClient, LlmConfig};
-use crate::paperless::{get_data_from_paperless, get_document, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
+use crate::paperless::{get_document, get_document_ids, get_default_fields, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
 use crate::paperless_defaultfields::extract_default_fields;
 
@@ -138,23 +138,34 @@ fn prompt_and_mode() -> (String, Mode) {
 }
 
 async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
+    process_document(client, llm, model, base_url, &fields, id).await
+}
+
+/// Reads the document fresh, so changes made since the run listed it are kept.
+async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, fields: &Vec<Field>, id: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let (prompt_base, mode) = prompt_and_mode();
+    let model = &LlmConfig::from_vars(config::var).map(|c| c.model).unwrap_or_else(|_| model.to_string());
     let mut attempt = 1;
     let document = loop {
         match get_document(client, base_url, id).await {
             Ok(document) => break document,
             Err(e) if attempt < 5 => slog_scope::warn!("Document {} not readable yet (attempt {}): {}", id, attempt, e),
-            Err(e) => return Err(e.to_string().into()),
+            Err(e) => return Err(e as Box<dyn std::error::Error>),
         }
         attempt += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     };
-    if is_tagged(&document, &fields) {
+    if is_tagged(&document, fields) {
         slog_scope::info!("Document {} is already tagged, skipping", id);
         return Ok(());
     }
-    process_documents_batch(&vec![document], llm, model, &prompt_base, client, &fields, base_url, mode).await
+    process_documents_batch(&vec![document], llm, model, &prompt_base, client, fields, base_url, mode).await
+}
+
+/// Paperless unreachable or failing, not a problem with one document.
+fn is_outage(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout() || e.status().is_some_and(|s| s.is_server_error()))
 }
 
 fn is_tagged(document: &Document, fields: &[Field]) -> bool {
@@ -163,26 +174,24 @@ fn is_tagged(document: &Document, fields: &[Field]) -> bool {
     })
 }
 
-async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let (prompt_base, mode) = prompt_and_mode();
+async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let fields = query_custom_fields(client, base_url).await?;
-    match get_data_from_paperless(&client, &base_url, filter).await {
-        Ok(mut data) => {
-            loop {
-                process_documents_batch(&data.results, llm, model, &prompt_base, client, &fields, base_url, mode).await?;
-
-                if let Some(url) = data.next {
-                    match get_next_data_from_paperless(&client, url.as_str()).await {
-                        Ok(next_data) => {
-                            data = next_data;
-                        }
-                        Err(e) => {
-                            slog_scope::error!("Error while interacting with paperless: {}", e);
+    let has_tagged_field = fields.iter().any(|f| f.name == "tagged");
+    match get_document_ids(client, base_url, filter, has_tagged_field).await {
+        Ok(ids) => {
+            let mut failures_in_a_row = 0;
+            for id in ids {
+                match process_document(client, llm, model, base_url, &fields, id).await {
+                    Ok(()) => failures_in_a_row = 0,
+                    Err(e) if !is_outage(e.as_ref()) => slog_scope::error!("Error while processing document {}: {}", id, e),
+                    Err(e) => {
+                        slog_scope::error!("Error while processing document {}: {}", id, e);
+                        failures_in_a_row += 1;
+                        if failures_in_a_row >= 3 {
+                            slog_scope::error!("{} documents in a row failed, paperless may be down; stopping this run, the rest waits for the next one", failures_in_a_row);
                             break;
                         }
                     }
-                } else {
-                    break;
                 }
             }
         }
@@ -200,6 +209,10 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
     let split_config = split::Config::from_vars(config::var)?;
 
     Ok(for document in documents {
+        if is_tagged(document, fields) {
+            slog_scope::debug!("Document {} is already tagged, skipping", document.id);
+            continue;
+        }
         let reread;
         let document = match split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
             split::Outcome::Handled => continue,
@@ -295,10 +308,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let default_filter = config::var("PAPERLESS_FILTER").unwrap_or_else(|| "NOT tagged=true".to_string());
+    let filter = config::var("PAPERLESS_FILTER").filter(|f| !f.trim().is_empty());
+    if filter.as_deref().is_some_and(|f| f.contains('%') || f.contains('&')) {
+        slog_scope::warn!("PAPERLESS_FILTER contains % or &: since 2.7.5 doclytics URL-encodes it, so give it as plain text, not encoded and without extra URL parameters");
+    }
 
     let Some(token) = config::var("DOCLYTICS_WEBHOOK_TOKEN").filter(|t| !t.is_empty()) else {
-        return process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await;
+        return process_documents(&client, &llm, &model, &base_url, filter.as_deref()).await;
     };
     let port: u16 = config::var("DOCLYTICS_PORT").unwrap_or_else(|| "3000".to_string()).parse()?;
     let ui_auth = server::UiAuth::from_var(config::var("DOCLYTICS_UI_AUTH")).unwrap_or_else(|e| {
@@ -316,7 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    if let Err(e) = process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await {
+    if let Err(e) = process_documents(&client, &llm, &model, &base_url, filter.as_deref()).await {
         slog_scope::error!("Error while processing pending documents: {}", e);
     }
     while let Some(id) = queued.recv().await {
