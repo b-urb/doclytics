@@ -149,8 +149,9 @@ pub enum TaskStatus {
 }
 
 /// Reads a task's status from `/api/tasks/?task_id=`, which answers with a list or a page of results.
-pub fn task_status(body: &Value) -> TaskStatus {
-    let task = body.get("results").unwrap_or(body).get(0);
+pub fn task_status(body: &Value, task_id: &str) -> TaskStatus {
+    let tasks = body.get("results").unwrap_or(body).as_array();
+    let task = tasks.and_then(|t| t.iter().find(|t| t.get("task_id").and_then(Value::as_str) == Some(task_id)));
     let status = task.and_then(|t| t.get("status")).and_then(Value::as_str).unwrap_or_default().to_lowercase();
     match status.as_str() {
         "success" => TaskStatus::Done,
@@ -171,7 +172,7 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
     let start = std::time::Instant::now();
     loop {
         match client.get(url.clone()).send().await.and_then(|r| r.error_for_status()) {
-            Ok(response) => match task_status(&response.json().await.unwrap_or_default()) {
+            Ok(response) => match task_status(&response.json().await.unwrap_or_default(), task_id) {
                 TaskStatus::Running => {}
                 ended => return ended,
             },
@@ -603,12 +604,13 @@ mod tests {
 
     #[test]
     fn task_status_reads_list_and_page() {
-        let page = serde_json::json!({"count": 1, "results": [{"status": "success"}]});
-        assert_eq!(task_status(&page), TaskStatus::Done);
-        assert_eq!(task_status(&serde_json::json!([{"status": "SUCCESS"}])), TaskStatus::Done);
-        assert_eq!(task_status(&serde_json::json!([{"status": "started"}])), TaskStatus::Running);
-        assert_eq!(task_status(&serde_json::json!({"count": 0, "results": []})), TaskStatus::Running);
-        assert_eq!(task_status(&serde_json::json!([{"status": "failure", "result_data": "bad pdf"}])), TaskStatus::Failed("failure: \"bad pdf\"".into()));
+        let page = serde_json::json!({"count": 1, "results": [{"task_id": "a", "status": "success"}]});
+        assert_eq!(task_status(&page, "a"), TaskStatus::Done);
+        assert_eq!(task_status(&serde_json::json!([{"task_id": "a", "status": "SUCCESS"}]), "a"), TaskStatus::Done);
+        assert_eq!(task_status(&serde_json::json!([{"task_id": "a", "status": "started"}]), "a"), TaskStatus::Running);
+        assert_eq!(task_status(&serde_json::json!({"count": 0, "results": []}), "a"), TaskStatus::Running);
+        assert_eq!(task_status(&serde_json::json!([{"task_id": "b", "status": "success"}, {"task_id": "a", "status": "pending"}]), "a"), TaskStatus::Running);
+        assert_eq!(task_status(&serde_json::json!([{"task_id": "a", "status": "failure", "result_data": "bad pdf"}]), "a"), TaskStatus::Failed("failure: \"bad pdf\"".into()));
     }
 
     fn doc(tags: Vec<u32>, custom_fields: Value) -> Document {
