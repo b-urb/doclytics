@@ -54,13 +54,23 @@ pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, 
     let mut ids = Vec::new();
     for page in 1.. {
         let mut page_url = base.clone();
-        page_url.query_pairs_mut().append_pair("fields", "id").append_pair("page_size", "100").append_pair("page", &page.to_string());
-        let body: Value = client.get(page_url).send().await?.error_for_status()?.json().await?;
-        ids.extend(body["results"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_u64()).map(|id| id as u32));
+        page_url.query_pairs_mut().append_pair("fields", "id").append_pair("ordering", "id").append_pair("page_size", "100").append_pair("page", &page.to_string());
+        let body: Value = match client.get(page_url).send().await.and_then(|r| r.error_for_status()) {
+            Ok(response) => response.json().await?,
+            Err(e) if !ids.is_empty() => {
+                slog_scope::error!("Reading page {} of the document list failed, processing the {} ids read so far: {}", page, ids.len(), e);
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let results = body["results"].as_array().ok_or_else(|| format!("document list without results: {}", body))?;
+        ids.extend(results.iter().filter_map(|d| d["id"].as_u64()).map(|id| id as u32));
         if body["next"].is_null() {
             break;
         }
     }
+    ids.sort_unstable();
+    ids.dedup();
     slog_scope::info!("Successfully retrieved {} Documents", ids.len());
     Ok(ids)
 }
