@@ -130,15 +130,21 @@ pub async fn delete_pages(client: &Client, base_url: &str, id: u32, pages: &[u32
     Ok(())
 }
 
-/// Returns the id of paperless's task when it queued the split (paperless 3), None when it split in the request.
-pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &str, delete_originals: bool) -> Result<Option<String>, Box<dyn StdError + Send + Sync>> {
+/// Returns paperless's answer: `task_id` when it queued the split (paperless 3), Null when the answer could not be read.
+pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &str, delete_originals: bool) -> Result<Value, Box<dyn StdError + Send + Sync>> {
     let body = serde_json::json!({"documents": [id], "method": "split", "parameters": {"pages": pages, "delete_originals": delete_originals}});
     let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
     if let Err(e) = response.error_for_status_ref() {
         return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
     }
-    let body: Value = response.json().await.unwrap_or_default();
-    Ok(body.get("task_id").and_then(Value::as_str).map(str::to_string))
+    Ok(response.json().await.unwrap_or_default())
+}
+
+/// File names of documents whose original file name starts with `prefix`.
+pub async fn original_file_names(client: &Client, base_url: &str, prefix: &str) -> Result<Vec<String>, Box<dyn StdError + Send + Sync>> {
+    let url = reqwest::Url::parse_with_params(&format!("{}/api/documents/", base_url), &[("original_filename__istartswith", prefix), ("fields", "id,original_file_name"), ("page_size", "100")])?;
+    let body: Value = client.get(url).send().await?.error_for_status()?.json().await?;
+    Ok(body["results"].as_array().into_iter().flatten().filter_map(|d| d["original_file_name"].as_str().map(str::to_string)).collect())
 }
 
 #[derive(Debug, PartialEq)]
@@ -163,7 +169,7 @@ pub fn task_status(body: &Value, task_id: &str) -> TaskStatus {
     }
 }
 
-/// Polls a paperless task until it ends; Running after the timeout.
+/// Polls a paperless task until it ends. Running after the timeout, or at once when the token may not read it.
 pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeout: std::time::Duration) -> TaskStatus {
     let url = match reqwest::Url::parse_with_params(&format!("{}/api/tasks/", base_url), &[("task_id", task_id)]) {
         Ok(url) => url,
@@ -171,7 +177,11 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
     };
     let start = std::time::Instant::now();
     loop {
-        match client.get(url.clone()).send().await.and_then(|r| r.error_for_status()) {
+        match client.get(url.clone()).timeout(std::time::Duration::from_secs(30)).send().await {
+            Ok(response) if response.status().is_client_error() => {
+                slog_scope::warn!("Reading paperless task {} failed: {}", task_id, response.status());
+                return TaskStatus::Running;
+            }
             Ok(response) => match task_status(&response.json().await.unwrap_or_default(), task_id) {
                 TaskStatus::Running => {}
                 ended => return ended,
