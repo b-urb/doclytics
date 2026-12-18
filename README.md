@@ -221,7 +221,7 @@ false in the UI.
 
 ### Webhook mode
 
-By default doclytics processes every document matching `PAPERLESS_FILTER` once and exits (run it on a schedule).
+By default doclytics processes every document matching `PAPERLESS_FILTER` once and exits (run it on a schedule). If the document list cannot be read in full, it processes nothing and exits with an error, as it does when paperless fails three documents in a row, so a scheduled job shows the run as failed.
 With `DOCLYTICS_WEBHOOK_TOKEN` set it instead stays running: it processes pending documents once at startup, then
 listens on `DOCLYTICS_PORT` for paperless to report new documents and processes each one right away, one at a time.
 

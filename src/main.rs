@@ -174,28 +174,25 @@ fn is_tagged(document: &Document, fields: &[Field]) -> bool {
     })
 }
 
+/// Fails when the document list cannot be read in full (nothing is processed then) or paperless goes down during the run, so a scheduled Job shows the run as failed.
 async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let fields = query_custom_fields(client, base_url).await?;
     let has_tagged_field = fields.iter().any(|f| f.name == "tagged");
-    match get_document_ids(client, base_url, filter, has_tagged_field).await {
-        Ok(ids) => {
-            let mut failures_in_a_row = 0;
-            for id in ids {
-                match process_document(client, llm, model, base_url, &fields, id).await {
-                    Ok(()) => failures_in_a_row = 0,
-                    Err(e) if !is_outage(e.as_ref()) => slog_scope::error!("Error while processing document {}: {}", id, e),
-                    Err(e) => {
-                        slog_scope::error!("Error while processing document {}: {}", id, e);
-                        failures_in_a_row += 1;
-                        if failures_in_a_row >= 3 {
-                            slog_scope::error!("{} documents in a row failed, paperless may be down; stopping this run, the rest waits for the next one", failures_in_a_row);
-                            break;
-                        }
-                    }
+    let ids = get_document_ids(client, base_url, filter, has_tagged_field).await
+        .map_err(|e| format!("Error while interacting with paperless, no document processed: {}", e))?;
+    let mut failures_in_a_row = 0;
+    for id in ids {
+        match process_document(client, llm, model, base_url, &fields, id).await {
+            Ok(()) => failures_in_a_row = 0,
+            Err(e) if !is_outage(e.as_ref()) => slog_scope::error!("Error while processing document {}: {}", id, e),
+            Err(e) => {
+                slog_scope::error!("Error while processing document {}: {}", id, e);
+                failures_in_a_row += 1;
+                if failures_in_a_row >= 3 {
+                    return Err(format!("{} documents in a row failed, paperless may be down; run stopped, the rest waits for the next one", failures_in_a_row).into());
                 }
             }
         }
-        Err(e) => slog_scope::error!("Error while interacting with paperless: {}", e),
     }
     status::run_finished();
     Ok(())
@@ -386,6 +383,39 @@ fn create_mode_from_env(env_key: &str) -> Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Page 1 of the document list answers, page 2 fails: the run must fail and change nothing.
+    #[tokio::test]
+    async fn failed_list_page_fails_the_run_and_changes_nothing() {
+        use axum::http::{Method, StatusCode, Uri};
+        use std::sync::{Arc, Mutex};
+        let requests: Arc<Mutex<Vec<String>>> = Default::default();
+        let log = requests.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let log = log.clone();
+            async move {
+                log.lock().unwrap().push(format!("{} {}", method, uri));
+                let query = uri.query().unwrap_or_default().to_string();
+                match uri.path() {
+                    "/api/custom_fields/" => (StatusCode::OK, r#"{"count":1,"next":null,"previous":null,"results":[{"id":1,"name":"tagged","data_type":"boolean"}]}"#.to_string()),
+                    "/api/documents/" if query.contains("page=1") => (StatusCode::OK, r#"{"count":2,"next":"http://x/api/documents/?page=2","previous":null,"results":[{"id":7}]}"#.to_string()),
+                    "/api/documents/" => (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string()),
+                    _ => (StatusCode::OK, "{}".to_string()),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let llm = LlmClient::new(&LlmConfig::from_vars(|k| (k == "LLM_BASE_URL").then(|| format!("{}/v1", base_url))).unwrap());
+
+        let result = process_documents(&Client::new(), &llm, "m", &base_url, None).await;
+
+        assert!(result.is_err(), "a failed list page must fail the run");
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().all(|r| r.starts_with("GET /api/custom_fields/") || r.starts_with("GET /api/documents/?")), "no document read or changed: {:?}", requests);
+        assert!(requests.iter().any(|r| r.contains("page=2")));
+    }
 
     #[test]
     fn test_extract_json_object() {

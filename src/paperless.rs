@@ -46,7 +46,7 @@ pub fn documents_url(url: &str, filter: Option<&str>, has_tagged_field: bool) ->
     Ok(reqwest::Url::parse_with_params(&format!("{}/api/documents/", url), params)?)
 }
 
-/// Ids of all matching documents, read in full before any is processed: tagging shrinks the default result set, so paging through it while processing would skip documents.
+/// Ids of all matching documents, read in full before any is processed: tagging shrinks the default result set, so paging through it while processing would skip documents. Fails if any page fails.
 pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
     let base = documents_url(url, filter, has_tagged_field)?;
     slog_scope::info!("Retrieve Documents from paperless at: {}", base);
@@ -60,18 +60,11 @@ pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, 
             let page_ids: Vec<u32> = results.iter().filter_map(|d| d["id"].as_u64()).map(|id| id as u32).collect();
             Ok::<_, Box<dyn StdError + Send + Sync>>((page_ids, body["next"].is_null()))
         };
-        match read.await {
-            Ok((page_ids, last)) => {
-                ids.extend(page_ids);
-                if last {
-                    break;
-                }
-            }
-            Err(e) if !ids.is_empty() => {
-                slog_scope::error!("Reading page {} of the document list failed, processing the {} ids read so far: {}", page, ids.len(), e);
-                break;
-            }
-            Err(e) => return Err(e),
+        // A run on part of the list would look complete, so any failed page fails the run before a document is touched.
+        let (page_ids, last) = read.await.map_err(|e| format!("reading page {} of the document list failed: {}", page, e))?;
+        ids.extend(page_ids);
+        if last {
+            break;
         }
     }
     ids.sort_unstable();
