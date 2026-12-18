@@ -5,7 +5,7 @@
 
 paperless_base_url = "http://paperless:8000"
 paperless_token = "REPLACE_ME"
-# paperless_filter = "NOT tagged=true"
+# paperless_filter = "tag:inbox"
 
 # llm_base_url = "https://openrouter.ai/api/v1"
 # llm_api_key = "sk-or-..."

@@ -34,16 +34,28 @@ pub struct DefaultField {
     matching_algorithm: u8,
 }
 
+/// Paperless's full-text search cannot read custom fields, so untagged documents are asked for with a field query.
+pub const UNTAGGED_QUERY: (&str, &str) = ("custom_field_query", r#"["NOT",["tagged","exact",true]]"#);
+
+/// `filter` is a full-text query (`PAPERLESS_FILTER`), else the documents not tagged yet, else all of them.
+pub fn documents_url(url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<reqwest::Url, Box<dyn StdError + Send + Sync>> {
+    let params: Vec<(&str, &str)> = match filter {
+        Some(filter) => vec![("query", filter)],
+        None if has_tagged_field => vec![UNTAGGED_QUERY],
+        None => vec![],
+    };
+    Ok(reqwest::Url::parse_with_params(&format!("{}/api/documents/", url), params)?)
+}
+
 pub async fn get_data_from_paperless(
     client: &Client,
     url: &str,
-    filter: &str,
+    filter: Option<&str>,
+    has_tagged_field: bool,
 ) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    // Read token from environment
-    //Define filter string
-    let filter = filter;
-    slog_scope::info!("Retrieve Documents from paperless at: {}, with query: {}",url, filter);
-    let response = client.get(format!("{}/api/documents/?query={}", url, filter)).send().await?;
+    let request_url = documents_url(url, filter, has_tagged_field)?;
+    slog_scope::info!("Retrieve Documents from paperless at: {}", request_url);
+    let response = client.get(request_url).send().await?;
 
 
     let response_result = response.error_for_status();
@@ -616,6 +628,15 @@ fn map_to_string(map: &Map<String, Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documents_url_asks_for_untagged_documents_by_default() {
+        let url = documents_url("https://p", None, true).unwrap();
+        assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("custom_field_query".into(), r#"["NOT",["tagged","exact",true]]"#.into())]);
+        assert_eq!(documents_url("https://p", None, false).unwrap().query_pairs().count(), 0);
+        let url = documents_url("https://p", Some("tag:inbox & more"), true).unwrap();
+        assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("query".into(), "tag:inbox & more".into())]);
+    }
 
     #[test]
     fn task_status_reads_list_and_page() {

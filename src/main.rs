@@ -163,10 +163,11 @@ fn is_tagged(document: &Document, fields: &[Field]) -> bool {
     })
 }
 
-async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
-    match get_data_from_paperless(&client, &base_url, filter).await {
+    let has_tagged_field = fields.iter().any(|f| f.name == "tagged");
+    match get_data_from_paperless(&client, &base_url, filter, has_tagged_field).await {
         Ok(mut data) => {
             loop {
                 process_documents_batch(&data.results, llm, model, &prompt_base, client, &fields, base_url, mode).await?;
@@ -200,6 +201,10 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
     let split_config = split::Config::from_vars(config::var)?;
 
     Ok(for document in documents {
+        if is_tagged(document, fields) {
+            slog_scope::debug!("Document {} is already tagged, skipping", document.id);
+            continue;
+        }
         let reread;
         let document = match split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
             split::Outcome::Handled => continue,
@@ -295,10 +300,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let default_filter = config::var("PAPERLESS_FILTER").unwrap_or_else(|| "NOT tagged=true".to_string());
+    let filter = config::var("PAPERLESS_FILTER").filter(|f| !f.trim().is_empty());
 
     let Some(token) = config::var("DOCLYTICS_WEBHOOK_TOKEN").filter(|t| !t.is_empty()) else {
-        return process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await;
+        return process_documents(&client, &llm, &model, &base_url, filter.as_deref()).await;
     };
     let port: u16 = config::var("DOCLYTICS_PORT").unwrap_or_else(|| "3000".to_string()).parse()?;
     let ui_auth = server::UiAuth::from_var(config::var("DOCLYTICS_UI_AUTH")).unwrap_or_else(|e| {
@@ -316,7 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    if let Err(e) = process_documents(&client, &llm, &model, &base_url, default_filter.as_str()).await {
+    if let Err(e) = process_documents(&client, &llm, &model, &base_url, filter.as_deref()).await {
         slog_scope::error!("Error while processing pending documents: {}", e);
     }
     while let Some(id) = queued.recv().await {
