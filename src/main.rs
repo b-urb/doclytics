@@ -40,7 +40,7 @@ struct Document {
     original_file_name: Option<String>,
     archived_file_name: Option<String>,
     owner: Option<u32>,
-    notes: Vec<String>,
+    notes: Vec<Value>,
     tags: Vec<u32>,
     user_can_change: bool,
     #[serde(default)]
@@ -200,9 +200,15 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
     let split_config = split::Config::from_vars(config::var)?;
 
     Ok(for document in documents {
-        if split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
-            continue;
-        }
+        let reread;
+        let document = match split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
+            split::Outcome::Handled => continue,
+            split::Outcome::Unchanged => document,
+            split::Outcome::Reread(fresh) => {
+                reread = fresh;
+                &reread
+            }
+        };
         let errors_before = status::errors_total();
         slog_scope::trace!("Document Content: {}", document.content);
         slog_scope::info!("Generate Response with LLM {}", model);

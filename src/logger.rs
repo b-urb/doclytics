@@ -11,8 +11,8 @@ lazy_static! {
         let level = get_log_level();
         let decorator = slog_term::TermDecorator::new().stdout().build();
         let drain = slog_term::FullFormat::new(decorator).build().fuse();
+        let drain = slog_async::Async::new(drain).overflow_strategy(slog_async::OverflowStrategy::Block).build().fuse();
         let drain = slog::LevelFilter::new(drain, level).fuse();
-        let drain = slog_async::Async::new(drain).build().fuse();
         Logger::root(CaptureErrors(drain), o!())
     };
     static ref LOGGER_GUARD: Mutex<Option<slog_scope::GlobalLoggerGuard>> = Mutex::new(None);
