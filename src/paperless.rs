@@ -47,76 +47,23 @@ pub fn documents_url(url: &str, filter: Option<&str>, has_tagged_field: bool) ->
     Ok(reqwest::Url::parse_with_params(&format!("{}/api/documents/", url), params)?)
 }
 
-pub async fn get_data_from_paperless(
-    client: &Client,
-    url: &str,
-    filter: Option<&str>,
-    has_tagged_field: bool,
-) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    let request_url = documents_url(url, filter, has_tagged_field)?;
-    slog_scope::info!("Retrieve Documents from paperless at: {}", request_url);
-    let response = client.get(request_url).send().await?;
-
-
-    let response_result = response.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("Response from server while fetching documents: {}", body);
-
-            // Remove the "Document content: " prefix
-            let json = body.trim_start_matches("Document content: ");
-            //println!("{}",json);
-            // Parse the JSON string into a generic JSON structure
-            //let value: serde_json::Value = serde_json::from_str(json).unwrap();
-
-            // Print the part of the JSON structure that's causing the error
-            //let error_part = value.pointer("/results/0").unwrap();
-            //println!("Error part: {}", error_part);
-            // Parse the JSON string into the Response struct
-            parse_document_response(json)
-        }
-        Err(e) => {
-            slog_scope::error!("Error while fetching documents from paperless: {}",e);
-            Err(e.into())
+/// Ids of all matching documents, read in full before any is processed: tagging shrinks the default result set, so paging through it while processing would skip documents.
+pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
+    let base = documents_url(url, filter, has_tagged_field)?;
+    slog_scope::info!("Retrieve Documents from paperless at: {}", base);
+    let mut ids = Vec::new();
+    for page in 1.. {
+        let mut page_url = base.clone();
+        page_url.query_pairs_mut().append_pair("fields", "id").append_pair("page_size", "100").append_pair("page", &page.to_string());
+        let body: Value = client.get(page_url).send().await?.error_for_status()?.json().await?;
+        ids.extend(body["results"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_u64()).map(|id| id as u32));
+        if body["next"].is_null() {
+            break;
         }
     }
+    slog_scope::info!("Successfully retrieved {} Documents", ids.len());
+    Ok(ids)
 }
-
-pub async fn get_next_data_from_paperless(client: &Client,
-                                          url: &str,
-) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    // Read token from environment
-    //Define filter string
-    slog_scope::info!("Retrieve next page {}", url);
-    let response = client.get(format!("{}", url)).send().await?;
-
-
-    let response_result = response.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("Response from server while fetching documents: {}", body);
-
-            // Remove the "Document content: " prefix
-            let json = body.trim_start_matches("Document content: ");
-            //println!("{}",json);
-            // Parse the JSON string into a generic JSON structure
-            //let value: serde_json::Value = serde_json::from_str(json).unwrap();
-
-            // Print the part of the JSON structure that's causing the error
-            //let error_part = value.pointer("/results/0").unwrap();
-            //println!("Error part: {}", error_part);
-            // Parse the JSON string into the Response struct
-            parse_document_response(json)
-        }
-        Err(e) => {
-            slog_scope::error!("Error while fetching documents from paperless: {}",e);
-            Err(e.into())
-        }
-    }
-}
-
 
 pub async fn get_document(
     client: &Client,
@@ -209,25 +156,6 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
             return last;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
-}
-
-pub fn parse_document_response(json: &str) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
-    let data: Result<Response<Document>, _> = serde_json::from_str(json);
-    match data {
-        Ok(data) => {
-            slog_scope::info!("Successfully retrieved {} Documents", data.results.len());
-            Ok(data)
-        }
-        Err(e) => {
-            let column = e.column();
-            let start = (column as isize - 30).max(0) as usize;
-            let end = (column + 30).min(json.len());
-            slog_scope::error!("Error while creating json of document response from paperless {}", e);
-            slog_scope::error!("Error at column {}: {}", column, &json[start..end]);
-            slog_scope::trace!("Error occured in json {}", &json);
-            Err(e.into()) // Remove the semicolon here
-        }
     }
 }
 

@@ -20,7 +20,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
 use crate::llm_api::{ensure_model_available, generate_response, LlmClient, LlmConfig};
-use crate::paperless::{get_data_from_paperless, get_document, get_default_fields, get_next_data_from_paperless, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
+use crate::paperless::{get_document, get_document_ids, get_default_fields, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
 use crate::paperless_defaultfields::extract_default_fields;
 
@@ -164,26 +164,13 @@ fn is_tagged(document: &Document, fields: &[Field]) -> bool {
 }
 
 async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
     let has_tagged_field = fields.iter().any(|f| f.name == "tagged");
-    match get_data_from_paperless(&client, &base_url, filter, has_tagged_field).await {
-        Ok(mut data) => {
-            loop {
-                process_documents_batch(&data.results, llm, model, &prompt_base, client, &fields, base_url, mode).await?;
-
-                if let Some(url) = data.next {
-                    match get_next_data_from_paperless(&client, url.as_str()).await {
-                        Ok(next_data) => {
-                            data = next_data;
-                        }
-                        Err(e) => {
-                            slog_scope::error!("Error while interacting with paperless: {}", e);
-                            break;
-                        }
-                    }
-                } else {
-                    break;
+    match get_document_ids(client, base_url, filter, has_tagged_field).await {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(e) = process_document_by_id(client, llm, model, base_url, id).await {
+                    slog_scope::error!("Error while processing document {}: {}", id, e);
                 }
             }
         }
