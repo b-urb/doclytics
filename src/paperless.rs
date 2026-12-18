@@ -153,7 +153,7 @@ pub enum TaskStatus {
     Done,
     Failed(String),
     Running,
-    /// The token may not read the task, or paperless no longer has it.
+    /// The token may not read the task, or paperless has no such task.
     Unknown,
 }
 
@@ -168,6 +168,7 @@ pub fn task_status(body: &Value, task_id: &str) -> TaskStatus {
             let result = task.and_then(|t| t.get("result_data").or_else(|| t.get("result"))).cloned().unwrap_or_default();
             TaskStatus::Failed(format!("{}: {}", status, result))
         }
+        _ if task.is_none() => TaskStatus::Unknown,
         _ => TaskStatus::Running,
     }
 }
@@ -179,6 +180,7 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
         Err(e) => return TaskStatus::Failed(e.to_string()),
     };
     let start = std::time::Instant::now();
+    let mut last = TaskStatus::Running;
     loop {
         match client.get(url.clone()).timeout(std::time::Duration::from_secs(30)).send().await {
             Ok(response) if [401, 403, 404].contains(&response.status().as_u16()) => {
@@ -186,13 +188,13 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
                 return TaskStatus::Unknown;
             }
             Ok(response) => match task_status(&response.json().await.unwrap_or_default(), task_id) {
-                TaskStatus::Running => {}
+                status @ (TaskStatus::Running | TaskStatus::Unknown) => last = status,
                 ended => return ended,
             },
             Err(e) => slog_scope::warn!("Reading paperless task {} failed, retrying: {}", task_id, e),
         }
         if start.elapsed() >= timeout {
-            return TaskStatus::Running;
+            return last;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -621,7 +623,7 @@ mod tests {
         assert_eq!(task_status(&page, "a"), TaskStatus::Done);
         assert_eq!(task_status(&serde_json::json!([{"task_id": "a", "status": "SUCCESS"}]), "a"), TaskStatus::Done);
         assert_eq!(task_status(&serde_json::json!([{"task_id": "a", "status": "started"}]), "a"), TaskStatus::Running);
-        assert_eq!(task_status(&serde_json::json!({"count": 0, "results": []}), "a"), TaskStatus::Running);
+        assert_eq!(task_status(&serde_json::json!({"count": 0, "results": []}), "a"), TaskStatus::Unknown);
         assert_eq!(task_status(&serde_json::json!([{"task_id": "b", "status": "success"}, {"task_id": "a", "status": "pending"}]), "a"), TaskStatus::Running);
         assert_eq!(task_status(&serde_json::json!([{"task_id": "a", "status": "failure", "result_data": "bad pdf"}]), "a"), TaskStatus::Failed("failure: \"bad pdf\"".into()));
     }
