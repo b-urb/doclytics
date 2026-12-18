@@ -145,12 +145,13 @@ async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, b
 /// Reads the document fresh, so changes made since the run listed it are kept.
 async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, fields: &Vec<Field>, id: u32) -> Result<(), Box<dyn std::error::Error>> {
     let (prompt_base, mode) = prompt_and_mode();
+    let model = &LlmConfig::from_vars(config::var).map(|c| c.model).unwrap_or_else(|_| model.to_string());
     let mut attempt = 1;
     let document = loop {
         match get_document(client, base_url, id).await {
             Ok(document) => break document,
             Err(e) if attempt < 5 => slog_scope::warn!("Document {} not readable yet (attempt {}): {}", id, attempt, e),
-            Err(e) => return Err(e.to_string().into()),
+            Err(e) => return Err(e as Box<dyn std::error::Error>),
         }
         attempt += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -160,6 +161,11 @@ async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_ur
         return Ok(());
     }
     process_documents_batch(&vec![document], llm, model, &prompt_base, client, fields, base_url, mode).await
+}
+
+/// Paperless unreachable or failing, not a problem with one document.
+fn is_outage(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout() || e.status().is_some_and(|s| s.is_server_error()))
 }
 
 fn is_tagged(document: &Document, fields: &[Field]) -> bool {
@@ -177,6 +183,7 @@ async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_u
             for id in ids {
                 match process_document(client, llm, model, base_url, &fields, id).await {
                     Ok(()) => failures_in_a_row = 0,
+                    Err(e) if !is_outage(e.as_ref()) => slog_scope::error!("Error while processing document {}: {}", id, e),
                     Err(e) => {
                         slog_scope::error!("Error while processing document {}: {}", id, e);
                         failures_in_a_row += 1;
@@ -302,6 +309,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let filter = config::var("PAPERLESS_FILTER").filter(|f| !f.trim().is_empty());
+    if filter.as_deref().is_some_and(|f| f.contains('%') || f.contains('&')) {
+        slog_scope::warn!("PAPERLESS_FILTER contains % or &: since 2.7.5 doclytics URL-encodes it, so give it as plain text, not encoded and without extra URL parameters");
+    }
 
     let Some(token) = config::var("DOCLYTICS_WEBHOOK_TOKEN").filter(|t| !t.is_empty()) else {
         return process_documents(&client, &llm, &model, &base_url, filter.as_deref()).await;
