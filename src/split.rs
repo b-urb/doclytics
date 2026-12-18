@@ -84,10 +84,10 @@ pub fn part_of(original_file_name: &str) -> Option<(u32, u32, u32)> {
     Some((number(id)?, number(first)?, number(last)?))
 }
 
-/// A part of an earlier split: named like one, its original older, its page count that of the range.
+/// A part of an earlier split: named like one, its original older, no more pages than the range (blank page removal may drop some).
 pub fn is_split_part(document: &Document) -> bool {
     let Some((original, first, last)) = document.original_file_name.as_deref().and_then(part_of) else { return false };
-    original < document.id && first <= last && document.page_count.map_or(true, |n| n as u32 == last - first + 1)
+    original < document.id && first <= last && document.page_count.map_or(true, |n| n as u32 <= last - first + 1)
 }
 
 /// Marks the original tagged from a fresh read, so changes made while waiting for the split are kept.
@@ -267,7 +267,8 @@ mod tests {
         };
         assert!(is_split_part(&doc(1088, "1085_3-5.pdf", 3)));
         assert!(is_split_part(&doc(1086, "1085_1-1.pdf", 1)));
-        assert!(!is_split_part(&doc(1088, "1085_3-5.pdf", 2)), "page count must match the range");
+        assert!(is_split_part(&doc(1088, "1085_3-5.pdf", 2)), "a blank page removed from the part");
+        assert!(!is_split_part(&doc(1088, "1085_3-5.pdf", 4)), "more pages than the range");
         assert!(!is_split_part(&doc(40, "2024_05-17.pdf", 6)), "a date-named scan is no part");
         assert!(!is_split_part(&doc(40, "20240115_1-2.pdf", 2)), "the original must be older");
         assert!(!is_split_part(&doc(1088, "1085_5-3.pdf", 3)));
