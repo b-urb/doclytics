@@ -50,6 +50,24 @@ pub fn documents_url(url: &str, filter: Option<&str>, has_tagged_field: bool) ->
 pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
     let base = documents_url(url, filter, has_tagged_field)?;
     slog_scope::info!("Retrieve Documents from paperless at: {}", base);
+    // A run on part of the list would look complete, so a failed page reads the list again from page 1, and fails the run before a document is touched if it keeps failing.
+    let mut attempt = 1;
+    let ids = loop {
+        match read_document_ids(client, &base).await {
+            Ok(ids) => break ids,
+            Err(e) if attempt < LIST_ATTEMPTS => slog_scope::warn!("Reading the document list failed (attempt {}), reading it again: {}", attempt, e),
+            Err(e) => return Err(e),
+        }
+        attempt += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    };
+    slog_scope::info!("Successfully retrieved {} Documents", ids.len());
+    Ok(ids)
+}
+
+const LIST_ATTEMPTS: u32 = 3;
+
+async fn read_document_ids(client: &Client, base: &reqwest::Url) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
     let mut ids = Vec::new();
     for page in 1.. {
         let mut page_url = base.clone();
@@ -60,7 +78,6 @@ pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, 
             let page_ids: Vec<u32> = results.iter().filter_map(|d| d["id"].as_u64()).map(|id| id as u32).collect();
             Ok::<_, Box<dyn StdError + Send + Sync>>((page_ids, body["next"].is_null()))
         };
-        // A run on part of the list would look complete, so any failed page fails the run before a document is touched.
         let (page_ids, last) = read.await.map_err(|e| format!("reading page {} of the document list failed: {}", page, e))?;
         ids.extend(page_ids);
         if last {
@@ -69,7 +86,6 @@ pub async fn get_document_ids(client: &Client, url: &str, filter: Option<&str>, 
     }
     ids.sort_unstable();
     ids.dedup();
-    slog_scope::info!("Successfully retrieved {} Documents", ids.len());
     Ok(ids)
 }
 

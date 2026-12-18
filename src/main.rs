@@ -414,7 +414,7 @@ mod tests {
         assert!(result.is_err(), "a failed list page must fail the run");
         let requests = requests.lock().unwrap();
         assert!(requests.iter().all(|r| r.starts_with("GET /api/custom_fields/") || r.starts_with("GET /api/documents/?")), "no document read or changed: {:?}", requests);
-        assert!(requests.iter().any(|r| r.contains("page=2")));
+        assert_eq!(requests.iter().filter(|r| r.contains("page=2")).count(), 3, "the list is read again before the run fails");
     }
 
     #[test]
