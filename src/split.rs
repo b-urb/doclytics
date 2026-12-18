@@ -2,11 +2,12 @@ use reqwest::Client;
 use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
-use crate::paperless::{split_document, update_document_fields};
+use crate::paperless::{split_document, update_document_fields, wait_for_task, TaskStatus};
 use crate::{extract_json_object, Document, Field, Mode};
 
 const MAX_PAGES: usize = 30;
 const PAGE_EXCERPT_CHARS: usize = 1500;
+const SPLIT_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
@@ -30,6 +31,8 @@ pub fn prompt(texts: &[String]) -> String {
     let mut prompt = format!(
         "The following text was read from one scanned PDF with {} pages. It may hold several separate documents \
         (letters, invoices, contracts, ...) that were scanned together. Decide which pages belong to which document. \
+        A cover letter belongs with the pages it encloses or refers to (an invoice, a certificate, terms), \
+        and an attachment stays with the letter it belongs to. \
         Answer only with a JSON array of arrays of page numbers, one inner array per document, in page order, \
         covering every page exactly once, for example [[1,2],[3]]. If all pages belong to one document, answer [[1,...,{}]]. \
         No other text.\n",
@@ -52,6 +55,13 @@ pub fn page_groups(answer: &str, page_count: usize) -> Result<Vec<Vec<u32>>, Str
     Ok(groups)
 }
 
+/// Paperless names the parts of a split `<id>_<first>-<last>.pdf`; their pages were already grouped once.
+pub fn is_split_part(original_file_name: Option<&str>) -> bool {
+    let Some((id, range)) = original_file_name.and_then(|n| n.strip_suffix(".pdf")).and_then(|n| n.split_once('_')) else { return false };
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    range.split_once('-').is_some_and(|(first, last)| numeric(id) && numeric(first) && numeric(last))
+}
+
 pub fn ranges(groups: &[Vec<u32>]) -> String {
     groups.iter().map(|g| match g.as_slice() {
         [single] => single.to_string(),
@@ -65,6 +75,10 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         return false;
     }
     let id = document.id;
+    if is_split_part(document.original_file_name.as_deref()) {
+        slog_scope::debug!("Document {}: a part of an earlier split, split check skipped", id);
+        return false;
+    }
     if document.page_count > Some(MAX_PAGES) {
         slog_scope::info!("Document {}: more than {} pages, split check skipped", id, MAX_PAGES);
         return false;
@@ -94,11 +108,25 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         slog_scope::info!("Document {}: would split into pages {} (dry run)", id, pages);
         return false;
     }
-    if let Err(e) = split_document(client, base_url, id, &pages, config.delete_original).await {
-        slog_scope::error!("Document {}: split into pages {} failed: {}", id, pages, e);
-        return false;
-    }
+    let task = match split_document(client, base_url, id, &pages, config.delete_original).await {
+        Ok(task) => task,
+        Err(e) => {
+            slog_scope::error!("Document {}: split into pages {} failed: {}", id, pages, e);
+            return false;
+        }
+    };
     slog_scope::info!("Document {}: split requested into pages {} (delete original: {})", id, pages, config.delete_original);
+    // The parts copy the original's custom fields when paperless's task runs: tagging the original before then would mark them tagged too.
+    if let Some(task) = task {
+        match wait_for_task(client, base_url, &task, SPLIT_TASK_TIMEOUT).await {
+            TaskStatus::Done => {}
+            TaskStatus::Failed(e) => {
+                slog_scope::error!("Document {}: paperless failed to split it into pages {}: {}", id, pages, e);
+                return false;
+            }
+            TaskStatus::Running => slog_scope::warn!("Document {}: paperless's split task {} still runs after {}s; marking the original tagged now, so its parts may come out tagged and skipped", id, task, SPLIT_TASK_TIMEOUT.as_secs()),
+        }
+    }
     if let Err(e) = update_document_fields(client, document, fields, &Default::default(), base_url, Mode::NoCreate).await {
         slog_scope::error!("Document {}: split requested but marking the original as tagged failed, it may be split again: {}", id, e);
     }
@@ -149,6 +177,16 @@ mod tests {
         assert!(prompt.contains("=== Page 1 ===\nStadtwerke Musterstadt") && prompt.contains("=== Page 3 ===\nDr. Weber"), "{}", prompt);
         let groups = page_groups("Here you go:\n```json\n[[1, 2], [3]]\n```", texts.len()).unwrap();
         assert_eq!(ranges(&groups), "1-2,3");
+    }
+
+    #[test]
+    fn split_parts_are_recognised_by_file_name() {
+        assert!(is_split_part(Some("1085_3-5.pdf")));
+        assert!(is_split_part(Some("1085_1-1.pdf")));
+        assert!(!is_split_part(Some("2026-12-18-07-51-15.pdf")));
+        assert!(!is_split_part(Some("invoice_2024-05.pdf")));
+        assert!(!is_split_part(Some("1085_3-5.png")));
+        assert!(!is_split_part(None));
     }
 
     #[test]

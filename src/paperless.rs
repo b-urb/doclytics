@@ -130,13 +130,58 @@ pub async fn delete_pages(client: &Client, base_url: &str, id: u32, pages: &[u32
     Ok(())
 }
 
-pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &str, delete_originals: bool) -> Result<(), Box<dyn StdError + Send + Sync>> {
+/// Returns the id of paperless's task when it queued the split (paperless 3), None when it split in the request.
+pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &str, delete_originals: bool) -> Result<Option<String>, Box<dyn StdError + Send + Sync>> {
     let body = serde_json::json!({"documents": [id], "method": "split", "parameters": {"pages": pages, "delete_originals": delete_originals}});
     let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
     if let Err(e) = response.error_for_status_ref() {
         return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
     }
-    Ok(())
+    let body: Value = response.json().await.unwrap_or_default();
+    Ok(body.get("task_id").and_then(Value::as_str).map(str::to_string))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TaskStatus {
+    Done,
+    Failed(String),
+    Running,
+}
+
+/// Reads a task's status from `/api/tasks/?task_id=`, which answers with a list or a page of results.
+pub fn task_status(body: &Value) -> TaskStatus {
+    let task = body.get("results").unwrap_or(body).get(0);
+    let status = task.and_then(|t| t.get("status")).and_then(Value::as_str).unwrap_or_default().to_lowercase();
+    match status.as_str() {
+        "success" => TaskStatus::Done,
+        "failure" | "revoked" => {
+            let result = task.and_then(|t| t.get("result_data").or_else(|| t.get("result"))).cloned().unwrap_or_default();
+            TaskStatus::Failed(format!("{}: {}", status, result))
+        }
+        _ => TaskStatus::Running,
+    }
+}
+
+/// Polls a paperless task until it ends; Running after the timeout.
+pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeout: std::time::Duration) -> TaskStatus {
+    let url = match reqwest::Url::parse_with_params(&format!("{}/api/tasks/", base_url), &[("task_id", task_id)]) {
+        Ok(url) => url,
+        Err(e) => return TaskStatus::Failed(e.to_string()),
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match client.get(url.clone()).send().await.and_then(|r| r.error_for_status()) {
+            Ok(response) => match task_status(&response.json().await.unwrap_or_default()) {
+                TaskStatus::Running => {}
+                ended => return ended,
+            },
+            Err(e) => slog_scope::warn!("Reading paperless task {} failed, retrying: {}", task_id, e),
+        }
+        if start.elapsed() >= timeout {
+            return TaskStatus::Running;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 pub fn parse_document_response(json: &str) -> Result<Response<Document>, Box<dyn StdError + Send + Sync>> {
@@ -555,6 +600,16 @@ fn map_to_string(map: &Map<String, Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_status_reads_list_and_page() {
+        let page = serde_json::json!({"count": 1, "results": [{"status": "success"}]});
+        assert_eq!(task_status(&page), TaskStatus::Done);
+        assert_eq!(task_status(&serde_json::json!([{"status": "SUCCESS"}])), TaskStatus::Done);
+        assert_eq!(task_status(&serde_json::json!([{"status": "started"}])), TaskStatus::Running);
+        assert_eq!(task_status(&serde_json::json!({"count": 0, "results": []})), TaskStatus::Running);
+        assert_eq!(task_status(&serde_json::json!([{"status": "failure", "result_data": "bad pdf"}])), TaskStatus::Failed("failure: \"bad pdf\"".into()));
+    }
 
     fn doc(tags: Vec<u32>, custom_fields: Value) -> Document {
         serde_json::from_value(serde_json::json!({
