@@ -37,13 +37,12 @@ pub struct DefaultField {
 /// Paperless's full-text search cannot read custom fields, so untagged documents are asked for with a field query.
 pub const UNTAGGED_QUERY: (&str, &str) = ("custom_field_query", r#"["NOT",["tagged","exact",true]]"#);
 
-/// `filter` is a full-text query (`PAPERLESS_FILTER`), else the documents not tagged yet, else all of them.
+/// The documents not tagged yet, narrowed by the full-text query `filter` (`PAPERLESS_FILTER`). Before the `tagged` field exists, all of them.
 pub fn documents_url(url: &str, filter: Option<&str>, has_tagged_field: bool) -> Result<reqwest::Url, Box<dyn StdError + Send + Sync>> {
-    let params: Vec<(&str, &str)> = match filter {
-        Some(filter) => vec![("query", filter)],
-        None if has_tagged_field => vec![UNTAGGED_QUERY],
-        None => vec![],
-    };
+    let mut params: Vec<(&str, &str)> = filter.map(|f| ("query", f)).into_iter().collect();
+    if has_tagged_field {
+        params.push(UNTAGGED_QUERY);
+    }
     Ok(reqwest::Url::parse_with_params(&format!("{}/api/documents/", url), params)?)
 }
 
@@ -573,7 +572,7 @@ mod tests {
         assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("custom_field_query".into(), r#"["NOT",["tagged","exact",true]]"#.into())]);
         assert_eq!(documents_url("https://p", None, false).unwrap().query_pairs().count(), 0);
         let url = documents_url("https://p", Some("tag:inbox & more"), true).unwrap();
-        assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("query".into(), "tag:inbox & more".into())]);
+        assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("query".into(), "tag:inbox & more".into()), ("custom_field_query".into(), r#"["NOT",["tagged","exact",true]]"#.into())]);
     }
 
     #[test]

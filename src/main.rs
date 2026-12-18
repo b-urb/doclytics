@@ -138,8 +138,13 @@ fn prompt_and_mode() -> (String, Mode) {
 }
 
 async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let (prompt_base, mode) = prompt_and_mode();
     let fields = query_custom_fields(client, base_url).await?;
+    process_document(client, llm, model, base_url, &fields, id).await
+}
+
+/// Reads the document fresh, so changes made since the run listed it are kept.
+async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, fields: &Vec<Field>, id: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let (prompt_base, mode) = prompt_and_mode();
     let mut attempt = 1;
     let document = loop {
         match get_document(client, base_url, id).await {
@@ -150,11 +155,11 @@ async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, b
         attempt += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     };
-    if is_tagged(&document, &fields) {
+    if is_tagged(&document, fields) {
         slog_scope::info!("Document {} is already tagged, skipping", id);
         return Ok(());
     }
-    process_documents_batch(&vec![document], llm, model, &prompt_base, client, &fields, base_url, mode).await
+    process_documents_batch(&vec![document], llm, model, &prompt_base, client, fields, base_url, mode).await
 }
 
 fn is_tagged(document: &Document, fields: &[Field]) -> bool {
@@ -168,9 +173,18 @@ async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_u
     let has_tagged_field = fields.iter().any(|f| f.name == "tagged");
     match get_document_ids(client, base_url, filter, has_tagged_field).await {
         Ok(ids) => {
+            let mut failures_in_a_row = 0;
             for id in ids {
-                if let Err(e) = process_document_by_id(client, llm, model, base_url, id).await {
-                    slog_scope::error!("Error while processing document {}: {}", id, e);
+                match process_document(client, llm, model, base_url, &fields, id).await {
+                    Ok(()) => failures_in_a_row = 0,
+                    Err(e) => {
+                        slog_scope::error!("Error while processing document {}: {}", id, e);
+                        failures_in_a_row += 1;
+                        if failures_in_a_row >= 3 {
+                            slog_scope::error!("{} documents in a row failed, paperless may be down; stopping this run, the rest waits for the next one", failures_in_a_row);
+                            break;
+                        }
+                    }
                 }
             }
         }
