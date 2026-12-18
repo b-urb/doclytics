@@ -21,8 +21,13 @@ pub enum Outcome {
     Reread(Document),
 }
 
-pub fn has_split_note(document: &Document) -> bool {
-    document.notes.iter().any(|n| n.get("note").and_then(Value::as_str).is_some_and(|t| t.starts_with(SPLIT_NOTE)))
+/// The latest split note on the document, with the id of paperless's split task when it named one.
+pub fn split_note(document: &Document) -> Option<Option<String>> {
+    let note = document.notes.iter()
+        .filter(|n| n.get("note").and_then(Value::as_str).is_some_and(|t| t.starts_with(SPLIT_NOTE)))
+        .max_by_key(|n| n.get("id").and_then(Value::as_u64).unwrap_or(0))?;
+    let text = note.get("note").and_then(Value::as_str).unwrap_or_default();
+    Some(text.split_once("(task ").and_then(|(_, rest)| rest.strip_suffix(')')).map(str::to_string))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,9 +121,22 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         slog_scope::info!("Document {}: part of a split of document {}, split check skipped", id, document.original_file_name.as_deref().and_then(part_of).map_or(0, |p| p.0));
         return Outcome::Unchanged;
     }
-    if has_split_note(document) {
-        slog_scope::info!("Document {}: split requested earlier (see its note), split check skipped", id);
-        return Outcome::Unchanged;
+    if let Some(task) = split_note(document) {
+        let status = match task {
+            Some(task) => wait_for_task(client, base_url, &task, std::time::Duration::ZERO).await,
+            None => TaskStatus::Done,
+        };
+        match status {
+            TaskStatus::Running => {
+                slog_scope::info!("Document {}: its split still runs in paperless, skipped for now", id);
+                return Outcome::Handled;
+            }
+            TaskStatus::Failed(_) => slog_scope::info!("Document {}: its earlier split failed in paperless, checking it again", id),
+            TaskStatus::Done | TaskStatus::Unknown => {
+                slog_scope::info!("Document {}: split earlier (see its note), split check skipped", id);
+                return Outcome::Unchanged;
+            }
+        }
     }
     if document.page_count > Some(MAX_PAGES) {
         slog_scope::info!("Document {}: more than {} pages, split check skipped", id, MAX_PAGES);
@@ -149,11 +167,6 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         slog_scope::info!("Document {}: would split into pages {} (dry run)", id, pages);
         return Outcome::Unchanged;
     }
-    // The note goes first: whatever happens next, no later run splits this document again.
-    if let Err(e) = add_note(client, base_url, id, &format!("{}{}", SPLIT_NOTE, pages)).await {
-        slog_scope::error!("Document {}: cannot leave the split note, not split: {}", id, e);
-        return Outcome::Unchanged;
-    }
     let answer = match split_document(client, base_url, id, &pages, config.delete_original).await {
         Ok(answer) => answer,
         Err(e) => {
@@ -162,8 +175,17 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         }
     };
     slog_scope::info!("Document {}: split requested into pages {} (delete original: {})", id, pages, config.delete_original);
+    let task = answer.get("task_id").and_then(Value::as_str);
+    // The note keeps later runs from splitting the original again, or tagging it while the split still runs. The parts do not inherit notes.
+    let note = match task {
+        Some(task) => format!("{}{} (task {})", SPLIT_NOTE, pages, task),
+        None => format!("{}{}", SPLIT_NOTE, pages),
+    };
+    if let Err(e) = add_note(client, base_url, id, &note).await {
+        slog_scope::error!("Document {}: split requested, but leaving its note failed; a later run may split it again: {}", id, e);
+    }
     // The parts copy the original's custom fields when paperless's task runs: tagging the original before then would mark them tagged too.
-    let status = match answer.get("task_id").and_then(Value::as_str) {
+    let status = match task {
         Some(task) => wait_for_task(client, base_url, task, SPLIT_TASK_TIMEOUT).await,
         None if answer.is_object() => TaskStatus::Done, // paperless 2 splits within the request
         None => TaskStatus::Running,
@@ -180,7 +202,7 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
                 Err(_) => Outcome::Handled,
             }
         }
-        TaskStatus::Running => {
+        TaskStatus::Running | TaskStatus::Unknown => {
             slog_scope::warn!("Document {}: split not seen to finish within {}s; the original stays untagged until a later run processes it", id, SPLIT_TASK_TIMEOUT.as_secs());
             Outcome::Handled
         }
@@ -263,9 +285,11 @@ mod tests {
             "user_can_change": true,
             "notes": [{"id": 3, "note": "call back", "created": "2026-12-18T08:00:00Z", "user": {"id": 1, "username": "bu"}}]
         })).unwrap();
-        assert!(!has_split_note(&doc));
+        assert_eq!(split_note(&doc), None);
         doc.notes.push(serde_json::json!({"id": 4, "note": "doclytics: split into pages 1,2,3-5"}));
-        assert!(has_split_note(&doc));
+        assert_eq!(split_note(&doc), Some(None));
+        doc.notes.push(serde_json::json!({"id": 9, "note": "doclytics: split into pages 1,2-5 (task 7ead17b1-bdf8)"}));
+        assert_eq!(split_note(&doc), Some(Some("7ead17b1-bdf8".to_string())), "the latest note wins");
     }
 
     #[test]

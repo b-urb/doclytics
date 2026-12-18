@@ -153,6 +153,8 @@ pub enum TaskStatus {
     Done,
     Failed(String),
     Running,
+    /// The token may not read the task, or paperless no longer has it.
+    Unknown,
 }
 
 /// Reads a task's status from `/api/tasks/?task_id=`, which answers with a list or a page of results.
@@ -170,7 +172,7 @@ pub fn task_status(body: &Value, task_id: &str) -> TaskStatus {
     }
 }
 
-/// Polls a paperless task until it ends. Running after the timeout, or at once when the token may not read it.
+/// Polls a paperless task until it ends or the timeout passes; a zero timeout polls once.
 pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeout: std::time::Duration) -> TaskStatus {
     let url = match reqwest::Url::parse_with_params(&format!("{}/api/tasks/", base_url), &[("task_id", task_id)]) {
         Ok(url) => url,
@@ -179,9 +181,9 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
     let start = std::time::Instant::now();
     loop {
         match client.get(url.clone()).timeout(std::time::Duration::from_secs(30)).send().await {
-            Ok(response) if response.status().is_client_error() => {
+            Ok(response) if [401, 403, 404].contains(&response.status().as_u16()) => {
                 slog_scope::warn!("Reading paperless task {} failed: {}", task_id, response.status());
-                return TaskStatus::Running;
+                return TaskStatus::Unknown;
             }
             Ok(response) => match task_status(&response.json().await.unwrap_or_default(), task_id) {
                 TaskStatus::Running => {}
