@@ -3,12 +3,27 @@ use serde_json::Value;
 use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
-use crate::paperless::{get_document, original_file_names, split_document, update_document_fields, wait_for_task, TaskStatus};
+use crate::paperless::{add_note, get_document, split_document, update_document_fields, wait_for_task, TaskStatus};
 use crate::{extract_json_object, Document, Field, Mode};
 
 const MAX_PAGES: usize = 30;
 const PAGE_EXCERPT_CHARS: usize = 1500;
-const SPLIT_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+const SPLIT_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Start of the note doclytics leaves on a document it splits. The parts do not inherit notes, so it marks the original only.
+const SPLIT_NOTE: &str = "doclytics: split into pages ";
+
+pub enum Outcome {
+    /// Split, or its split still runs: no further processing now.
+    Handled,
+    /// Not split: process the document as read.
+    Unchanged,
+    /// Not split after a wait: process this fresh copy, which keeps changes made meanwhile.
+    Reread(Document),
+}
+
+pub fn has_split_note(document: &Document) -> bool {
+    document.notes.iter().any(|n| n.get("note").and_then(Value::as_str).is_some_and(|t| t.starts_with(SPLIT_NOTE)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
@@ -70,14 +85,18 @@ pub fn is_split_part(document: &Document) -> bool {
     original < document.id && first <= last && document.page_count.map_or(true, |n| n as u32 == last - first + 1)
 }
 
-/// Marks the original tagged from a fresh read, so changes made since this run read it are kept.
-async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: u32) {
-    let result = match get_document(client, base_url, id).await {
-        Ok(fresh) => update_document_fields(client, &fresh, fields, &Default::default(), base_url, Mode::NoCreate).await.map(|_| ()).map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
+/// Marks the original tagged from a fresh read, so changes made while waiting for the split are kept.
+async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: u32, delete_original: bool) {
+    let fresh = match get_document(client, base_url, id).await {
+        Ok(fresh) => fresh,
+        Err(e) if delete_original && e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) => return,
+        Err(e) => {
+            slog_scope::error!("Document {}: split, but reading it to mark it tagged failed; a later run processes it without splitting: {}", id, e);
+            return;
+        }
     };
-    if let Err(e) = result {
-        slog_scope::error!("Document {}: split done but marking the original as tagged failed, a later run does it: {}", id, e);
+    if let Err(e) = update_document_fields(client, &fresh, fields, &Default::default(), base_url, Mode::NoCreate).await {
+        slog_scope::error!("Document {}: split, but marking it tagged failed; a later run processes it without splitting: {}", id, e);
     }
 }
 
@@ -88,41 +107,29 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 
-/// Returns true when the document needs no further processing now: it was split, its split is still queued, or a split of it already exists.
-pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient, model: &str, fields: &Vec<Field>, document: &Document, config: Config) -> bool {
+pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient, model: &str, fields: &Vec<Field>, document: &Document, config: Config) -> Outcome {
     if config.split == Action::Off || document.page_count.unwrap_or(0) < 2 {
-        return false;
+        return Outcome::Unchanged;
     }
     let id = document.id;
     if is_split_part(document) {
         slog_scope::info!("Document {}: part of a split of document {}, split check skipped", id, document.original_file_name.as_deref().and_then(part_of).map_or(0, |p| p.0));
-        return false;
+        return Outcome::Unchanged;
+    }
+    if has_split_note(document) {
+        slog_scope::info!("Document {}: split requested earlier (see its note), split check skipped", id);
+        return Outcome::Unchanged;
     }
     if document.page_count > Some(MAX_PAGES) {
         slog_scope::info!("Document {}: more than {} pages, split check skipped", id, MAX_PAGES);
-        return false;
+        return Outcome::Unchanged;
     }
-    if config.split == Action::On {
-        // An earlier run split it but did not see the split finish: tag the original now instead of splitting it again.
-        match original_file_names(client, base_url, &format!("{}_", id)).await {
-            Ok(names) if names.iter().any(|n| part_of(n).is_some_and(|p| p.0 == id)) => {
-                slog_scope::info!("Document {}: already split, marking the original tagged", id);
-                tag_original(client, base_url, fields, id).await;
-                return true;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                slog_scope::warn!("Document {}: cannot check for an earlier split, skipped until the next run: {}", id, e);
-                return true;
-            }
-        }
-    }
-    let Some(texts) = read_pages(client, base_url, document, "split check").await else { return false };
+    let Some(texts) = read_pages(client, base_url, document, "split check").await else { return Outcome::Unchanged };
     let answer = match generate_response(llm, &model.to_string(), prompt(&texts)).await {
         Ok(answer) => answer,
         Err(e) => {
             slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
-            return false;
+            return Outcome::Unchanged;
         }
     };
     let groups = match page_groups(&answer, texts.len()) {
@@ -130,23 +137,28 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         Err(e) => {
             slog_scope::warn!("Document {}: invalid split answer from LLM, nothing changed: {}", id, e);
             slog_scope::debug!("Split answer was: {}", answer);
-            return false;
+            return Outcome::Unchanged;
         }
     };
     if groups.len() < 2 {
         slog_scope::debug!("Document {}: one topic, not split", id);
-        return false;
+        return Outcome::Unchanged;
     }
     let pages = ranges(&groups);
     if config.split == Action::DryRun {
         slog_scope::info!("Document {}: would split into pages {} (dry run)", id, pages);
-        return false;
+        return Outcome::Unchanged;
+    }
+    // The note goes first: whatever happens next, no later run splits this document again.
+    if let Err(e) = add_note(client, base_url, id, &format!("{}{}", SPLIT_NOTE, pages)).await {
+        slog_scope::error!("Document {}: cannot leave the split note, not split: {}", id, e);
+        return Outcome::Unchanged;
     }
     let answer = match split_document(client, base_url, id, &pages, config.delete_original).await {
         Ok(answer) => answer,
         Err(e) => {
             slog_scope::error!("Document {}: split into pages {} failed: {}", id, pages, e);
-            return false;
+            return Outcome::Unchanged;
         }
     };
     slog_scope::info!("Document {}: split requested into pages {} (delete original: {})", id, pages, config.delete_original);
@@ -157,14 +169,22 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         None => TaskStatus::Running,
     };
     match status {
-        TaskStatus::Done => tag_original(client, base_url, fields, id).await,
+        TaskStatus::Done => {
+            tag_original(client, base_url, fields, id, config.delete_original).await;
+            Outcome::Handled
+        }
         TaskStatus::Failed(e) => {
             slog_scope::error!("Document {}: paperless failed to split it into pages {}: {}", id, pages, e);
-            return false;
+            match get_document(client, base_url, id).await {
+                Ok(fresh) => Outcome::Reread(fresh),
+                Err(_) => Outcome::Handled,
+            }
         }
-        TaskStatus::Running => slog_scope::warn!("Document {}: split not seen to finish within {}s; the original stays untagged and a later run tags it once its parts exist", id, SPLIT_TASK_TIMEOUT.as_secs()),
+        TaskStatus::Running => {
+            slog_scope::warn!("Document {}: split not seen to finish within {}s; the original stays untagged until a later run processes it", id, SPLIT_TASK_TIMEOUT.as_secs());
+            Outcome::Handled
+        }
     }
-    true
 }
 
 #[cfg(test)]
@@ -232,6 +252,20 @@ mod tests {
         assert!(!is_split_part(&doc(1088, "2026-12-18-07-51-15.pdf", 3)));
         assert!(!is_split_part(&doc(1088, "1085_3-5.png", 3)));
         assert_eq!(part_of("1085_+3-5.pdf"), None);
+    }
+
+    #[test]
+    fn split_note_marks_the_original() {
+        let mut doc: Document = serde_json::from_value(serde_json::json!({
+            "id": 1, "correspondent": null, "document_type": null, "storage_path": null, "title": "t", "content": "",
+            "created": "", "created_date": null, "modified": "", "added": "", "archive_serial_number": null,
+            "original_file_name": null, "archived_file_name": null, "owner": null, "tags": [], "custom_fields": [],
+            "user_can_change": true,
+            "notes": [{"id": 3, "note": "call back", "created": "2026-12-18T08:00:00Z", "user": {"id": 1, "username": "bu"}}]
+        })).unwrap();
+        assert!(!has_split_note(&doc));
+        doc.notes.push(serde_json::json!({"id": 4, "note": "doclytics: split into pages 1,2,3-5"}));
+        assert!(has_split_note(&doc));
     }
 
     #[test]

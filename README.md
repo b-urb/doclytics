@@ -137,7 +137,9 @@ Off by default. With `DOCLYTICS_SPLIT_DOCUMENTS=true`, doclytics checks every do
 3. The answer must name every page exactly once, in order, with each group a run of consecutive pages. Anything else is logged as an invalid answer and the document is left unchanged.
 4. A single group leaves the document untouched and processed as usual. Two or more groups are split with paperless's `bulk_edit` method `split`.
 
-After a split request doclytics waits until paperless's split task has finished (paperless 3 queues it; up to 10 minutes), then marks the original as `tagged` and does nothing else with it. It waits because the parts copy the original's custom fields when the task runs. If it does not see the task finish, the original stays untagged. A later run finds its parts and tags it then, without splitting it again. Paperless consumes the split documents as new documents named `<title> (split n)`, with files named `<id>_<first>-<last>.pdf`. They carry the original's tags and custom fields from before the split, so doclytics processes them like any new document: through the webhook, or on the next run. Their pages were grouped once, so the split check skips them, also when you split a document by hand in paperless.
+Before it asks paperless to split a document, doclytics leaves a note on it: `doclytics: split into pages 1,2,3-5`. The parts do not inherit notes, so the note marks the original only, and no later run splits it again. When the original is processed again (say its `tagged` field is set to false), it is processed as usual, without a split check.
+
+After the split request doclytics waits up to two minutes for paperless's split task (paperless 3 queues it), then marks the original as `tagged` and does nothing else with it. It waits because the parts copy the original's custom fields when the task runs. If it does not see the task finish, the original stays untagged and a later run processes it as usual. Paperless consumes the split documents as new documents named `<title> (split n)`, with files named `<id>_<first>-<last>.pdf`. They carry the original's tags and custom fields from before the split, so doclytics processes them like any new document: through the webhook, or on the next run. Their pages were grouped once, so the split check skips them, also when you split a document by hand in paperless.
 
 Safeguards:
 
@@ -146,7 +148,7 @@ Safeguards:
 * The original is kept unless `DOCLYTICS_SPLIT_DELETE_ORIGINAL=true`. Paperless then deletes it once the split documents are consumed.
 * Errors are logged and the document is left as it is. Paperless queues the split, so a failure there shows up only in paperless's own log.
 
-Limits: the split is only as good as the LLM's reading of the page text. The prompt keeps a cover letter with the pages it encloses, but the LLM may still separate them. Run dry-run on a batch before turning it on. The paperless token needs the add-document permission and must be able to read the tasks it starts, and with `DOCLYTICS_SPLIT_DELETE_ORIGINAL=true` it also needs delete permission and must own the document. Written against the paperless-ngx 2.20 API and tested live on 3.6.
+Limits: the split is only as good as the LLM's reading of the page text. The prompt keeps a cover letter with the pages it encloses, but the LLM may still separate them. Run dry-run on a batch before turning it on. The paperless token needs the add-document permission, may add notes and must be able to read the tasks it starts, and with `DOCLYTICS_SPLIT_DELETE_ORIGINAL=true` it also needs delete permission and must own the document. Written against the paperless-ngx 2.20 API and tested live on 3.6.
 
 ## LLM providers
 

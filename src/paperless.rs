@@ -140,11 +140,12 @@ pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &st
     Ok(response.json().await.unwrap_or_default())
 }
 
-/// File names of documents whose original file name starts with `prefix`.
-pub async fn original_file_names(client: &Client, base_url: &str, prefix: &str) -> Result<Vec<String>, Box<dyn StdError + Send + Sync>> {
-    let url = reqwest::Url::parse_with_params(&format!("{}/api/documents/", base_url), &[("original_filename__istartswith", prefix), ("fields", "id,original_file_name"), ("page_size", "100")])?;
-    let body: Value = client.get(url).send().await?.error_for_status()?.json().await?;
-    Ok(body["results"].as_array().into_iter().flatten().filter_map(|d| d["original_file_name"].as_str().map(str::to_string)).collect())
+pub async fn add_note(client: &Client, base_url: &str, id: u32, note: &str) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let response = client.post(format!("{}/api/documents/{}/notes/", base_url, id)).json(&serde_json::json!({"note": note})).send().await?;
+    if let Err(e) = response.error_for_status_ref() {
+        return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
