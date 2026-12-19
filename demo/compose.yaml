@@ -8,6 +8,7 @@ services:
     ports: ["127.0.0.1:8077:8000"]
     environment:
       PAPERLESS_REDIS: redis://redis:6379
+      PAPERLESS_SECRET_KEY: throwaway-demo-instance-only
       PAPERLESS_ADMIN_USER: demo
       PAPERLESS_ADMIN_PASSWORD: demo
       PAPERLESS_OCR_SKIP_ARCHIVE_FILE: always

@@ -56,14 +56,15 @@ pub fn status_page(s: &Status) -> String {
     page("Status", "/", &body)
 }
 
-const MODES: &[(&str, &str)] = &[("0", "0 · do nothing"), ("1", "1 · use existing only"), ("2", "2 · create missing")];
+const MODES: &[(&str, &str)] = &[("off", "off"), ("existing", "existing · only what paperless has"), ("create", "create · add what is missing")];
 
 pub fn current(key: &str) -> String {
-    config::var(key).unwrap_or_else(|| match key {
-        "MODE" => "0".to_string(),
-        "DOCLYTICS_TAGS" | "DOCLYTICS_DOCTYPE" | "DOCLYTICS_CORRESPONDENT" => "1".to_string(),
-        _ => String::new(),
-    })
+    let value = config::var(key).unwrap_or_default();
+    if !config::MODE_KEYS.contains(&key) {
+        return value;
+    }
+    let value = value.trim().to_lowercase();
+    if value.is_empty() { "existing".to_string() } else { value }
 }
 
 pub enum Notice {
@@ -106,16 +107,16 @@ pub fn config_page(notice: &Notice) -> String {
     let path = config::path().map(|p| p.display().to_string()).unwrap_or_default();
     let body = format!(
         "{}<form method=\"post\" action=\"/config\"><section><h2>LLM</h2>{}{}</section>\
-         <section><h2>Field modes</h2>{}{}{}{}</section>\
+         <section><h2>What to fill</h2>{}{}{}{}</section>\
          <button type=\"submit\">Save</button>\
          <p class=\"note\">Writes <code>{}</code>; other keys and comments stay. An environment variable overrides the file.</p></form>",
         notice,
         field("LLM_MODEL", "Model", "As the provider spells it. Checked against the provider's model list before saving. Empty: <code>OLLAMA_MODEL</code>.", &text),
-        field("BASE_PROMPT", "Prompt", "Empty: the built-in prompt for <code>LANGUAGE</code>.", &prompt),
-        field("MODE", "Custom fields", "", &mode),
-        field("DOCLYTICS_TAGS", "Tags", "", &mode),
-        field("DOCLYTICS_DOCTYPE", "Document type", "", &mode),
-        field("DOCLYTICS_CORRESPONDENT", "Correspondent", "", &mode),
+        field("BASE_PROMPT", "Prompt", "Rules for the model. Doclytics adds the fields and choices itself. Empty: the built-in rules for <code>LANGUAGE</code>.", &prompt),
+        field("DOCLYTICS_EXTRACT_CUSTOM_FIELDS", "Custom fields", "", &mode),
+        field("DOCLYTICS_EXTRACT_TAGS", "Tags", "", &mode),
+        field("DOCLYTICS_EXTRACT_DOCUMENT_TYPE", "Document type", "", &mode),
+        field("DOCLYTICS_EXTRACT_CORRESPONDENT", "Correspondent", "", &mode),
         escape(&path)
     );
     page("Config", "/config", &body)
@@ -146,6 +147,6 @@ mod tests {
     fn config_page_escapes_errors() {
         let html = config_page(&Notice::Error("<b>bad</b>".into()));
         assert!(html.contains("Not saved: &lt;b&gt;bad&lt;/b&gt;"));
-        assert!(html.contains("name=\"DOCLYTICS_TAGS\""));
+        assert!(html.contains("name=\"DOCLYTICS_EXTRACT_TAGS\""));
     }
 }

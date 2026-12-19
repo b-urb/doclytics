@@ -12,6 +12,8 @@ paperless_token = "REPLACE_ME"
 # llm_model = "openai/gpt-4o-mini"
 # doclytics_zdr = false
 # llm_reasoning_effort = "none"
+# llm_temperature = 0
+# llm_context = 4096
 
 # ollama_host = "localhost"
 # ollama_port = 11434
@@ -19,12 +21,8 @@ paperless_token = "REPLACE_ME"
 # ollama_model = "llama2:13b"
 
 # language = "EN"
-# base_prompt = "Please extract metadata from the provided document and return it in JSON format. ..."
+# base_prompt = "You file scanned documents in an archive. ..."
 # log_level = "info"
-# mode = 0
-# doclytics_tags = 1
-# doclytics_doctype = 1
-# doclytics_correspondent = 1
 
 # doclytics_webhook_token = "REPLACE_ME"
 # doclytics_port = 3000
@@ -35,3 +33,11 @@ paperless_token = "REPLACE_ME"
 
 # doclytics_split_documents = false
 # doclytics_split_delete_original = false
+
+# off: not asked. existing: only what paperless already has. create: add what is missing.
+[extract]
+# custom_fields = "existing"
+# fields = "topic, sender"
+# tags = "existing"
+# document_type = "existing"
+# correspondent = "existing"

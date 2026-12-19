@@ -8,6 +8,8 @@ pub struct LlmClient {
     url: String,
     zdr: bool,
     reasoning_effort: Option<String>,
+    temperature: Option<f64>,
+    pub context_tokens: usize,
 }
 
 pub struct LlmConfig {
@@ -16,6 +18,9 @@ pub struct LlmConfig {
     pub model: String,
     pub zdr: bool,
     pub reasoning_effort: Option<String>,
+    /// None: not sent, for models that refuse it.
+    pub temperature: Option<f64>,
+    pub context_tokens: usize,
 }
 
 impl LlmConfig {
@@ -34,7 +39,18 @@ impl LlmConfig {
                 _ => return Err(format!("DOCLYTICS_ZDR must be true or false, got {:?}", v)),
             },
         };
+        let temperature = match var("LLM_TEMPERATURE").map(|v| v.trim().to_lowercase()).as_deref() {
+            None | Some("") => Some(0.0),
+            Some("none") => None,
+            Some(v) => Some(v.parse().ok().filter(|t: &f64| (0.0..=2.0).contains(t)).ok_or_else(|| format!("LLM_TEMPERATURE must be a number from 0 to 2, or none, got {:?}", v))?),
+        };
+        let context_tokens = match var("LLM_CONTEXT").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => 4096,
+            Some(v) => v.parse().ok().filter(|n| *n >= 2048).ok_or_else(|| format!("LLM_CONTEXT must be a number of tokens, at least 2048, got {:?}", v))?,
+        };
         Ok(LlmConfig {
+            temperature,
+            context_tokens,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: var("LLM_API_KEY").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
             model: var("LLM_MODEL").filter(|m| !m.is_empty()).or_else(|| var("OLLAMA_MODEL")).filter(|m| !m.is_empty()).unwrap_or_else(|| "llama2:13b".to_string()),
@@ -56,19 +72,31 @@ impl LlmClient {
             url: format!("{}/chat/completions", config.base_url),
             zdr: config.zdr,
             reasoning_effort: config.reasoning_effort.clone(),
+            temperature: config.temperature,
+            context_tokens: config.context_tokens,
         }
     }
 }
 
-pub fn request_body(model: &str, prompt: &str, zdr: bool, reasoning_effort: Option<&str>) -> Value {
-    let mut body = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-    });
-    if zdr {
+const SEED: u32 = 42;
+
+fn request_body(llm: &LlmClient, model: &str, system: Option<&str>, user: &str, schema: Option<Value>) -> Value {
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+    messages.push(json!({"role": "user", "content": user}));
+    let mut body = json!({"model": model, "messages": messages, "seed": SEED});
+    if let Some(temperature) = llm.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(schema) = schema {
+        body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "document", "strict": true, "schema": schema}});
+    }
+    if llm.zdr {
         body["provider"] = json!({"zdr": true, "data_collection": "deny"});
     }
-    if let Some(effort) = reasoning_effort {
+    if let Some(effort) = &llm.reasoning_effort {
         body["reasoning_effort"] = json!(effort);
     }
     body
@@ -112,10 +140,12 @@ pub async fn ensure_model_available(llm: &LlmClient, model: &str) -> Result<(), 
 
 pub async fn generate_response(
     llm: &LlmClient,
-    model: &String,
-    prompt: String,
+    model: &str,
+    system: Option<&str>,
+    user: &str,
+    schema: Option<Value>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let res = llm.http.post(&llm.url).json(&request_body(model, &prompt, llm.zdr, llm.reasoning_effort.as_deref())).send().await?;
+    let res = llm.http.post(&llm.url).json(&request_body(llm, model, system, user, schema)).send().await?;
     let status = res.status();
     let text = res.text().await?;
     if !status.is_success() {
@@ -156,20 +186,33 @@ mod tests {
         assert_eq!(config(&[("LLM_MODEL", ""), ("OLLAMA_MODEL", "m"), ("LLM_API_KEY", " k\n")]).map(|c| (c.model, c.api_key)).unwrap(), ("m".to_string(), Some("k".to_string())));
     }
 
+    fn body(vars: &[(&str, &str)]) -> Value {
+        request_body(&LlmClient::new(&config(vars).unwrap()), "m", Some("rules"), "text", Some(json!({"type": "object"})))
+    }
+
+    #[test]
+    fn requests_are_deterministic_and_carry_the_schema() {
+        let b = body(&[]);
+        assert_eq!(b["messages"], json!([{"role": "system", "content": "rules"}, {"role": "user", "content": "text"}]));
+        assert_eq!((b["temperature"].as_f64(), b["seed"].as_u64()), (Some(0.0), Some(42)));
+        assert_eq!(b["response_format"]["json_schema"]["schema"]["type"], "object");
+        assert!(body(&[("LLM_TEMPERATURE", "none")]).get("temperature").is_none());
+        assert!(config(&[("LLM_TEMPERATURE", "warm")]).is_err());
+        assert_eq!(config(&[("LLM_CONTEXT", "32768")]).unwrap().context_tokens, 32768);
+        assert!(config(&[("LLM_CONTEXT", "32k")]).is_err());
+    }
+
     #[test]
     fn zdr_sets_provider_preferences() {
-        assert!(request_body("m", "p", false, None).get("provider").is_none());
-        let body = request_body("m", "p", true, None);
-        assert_eq!(body["provider"]["zdr"], true);
-        assert_eq!(body["provider"]["data_collection"], "deny");
+        assert!(body(&[]).get("provider").is_none());
+        assert_eq!(body(&[("DOCLYTICS_ZDR", "true")])["provider"], json!({"zdr": true, "data_collection": "deny"}));
     }
 
     #[test]
     fn reasoning_effort_is_sent_only_when_set() {
-        assert!(request_body("m", "p", false, None).get("reasoning_effort").is_none());
-        assert_eq!(request_body("m", "p", false, Some("none"))["reasoning_effort"], "none");
-        assert_eq!(config(&[("LLM_REASONING_EFFORT", " None ")]).unwrap().reasoning_effort.as_deref(), Some("none"));
-        assert!(config(&[("LLM_REASONING_EFFORT", "")]).unwrap().reasoning_effort.is_none());
+        assert!(body(&[]).get("reasoning_effort").is_none());
+        assert_eq!(body(&[("LLM_REASONING_EFFORT", " None ")])["reasoning_effort"], "none");
+        assert!(body(&[("LLM_REASONING_EFFORT", "")]).get("reasoning_effort").is_none());
     }
 
     #[test]

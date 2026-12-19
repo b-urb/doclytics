@@ -6,7 +6,7 @@ URL=http://localhost:8077
 until curl -sf "$URL/api/" -o /dev/null -u demo:demo; do sleep 2; done
 TOKEN=$(curl -sf -X POST "$URL/api/token/" -d username=demo -d password=demo | jq -r .token)
 H=(-H "Authorization: Token $TOKEN")
-for f in tagged:boolean title:string topic:string sender:string recipient:string urgency:string category:string; do
+for f in tagged:boolean topic:string sender:string recipient:string urgency:string category:string; do
   curl -sf "${H[@]}" "$URL/api/custom_fields/?name__iexact=${f%%:*}" | jq -e '.count > 0' >/dev/null ||
     curl -sf "${H[@]}" -H 'Content-Type: application/json' "$URL/api/custom_fields/" \
       -d "{\"name\":\"${f%%:*}\",\"data_type\":\"${f#*:}\"}" >/dev/null

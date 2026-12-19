@@ -1,8 +1,8 @@
 mod llm_api;
 mod paperless;
 mod logger;
-mod paperless_defaultfields;
-mod util;
+mod extract;
+mod eval;
 mod error;
 mod server;
 mod config;
@@ -19,10 +19,9 @@ use std::result::Result;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
-use crate::llm_api::{ensure_model_available, generate_response, LlmClient, LlmConfig};
-use crate::paperless::{get_document, get_document_ids, get_default_fields, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
-use substring::Substring;
-use crate::paperless_defaultfields::extract_default_fields;
+use crate::extract::{extract, Modes};
+use crate::llm_api::{ensure_model_available, LlmClient, LlmConfig};
+use crate::paperless::{get_all, get_document, get_document_ids, write_answer, Library};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Document {
@@ -67,25 +66,19 @@ struct Field {
     id: u32,
     name: String,
     data_type: String,
+    #[serde(default)]
+    extra_data: Value,
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    NoAnalyze,
-    Create,
-    NoCreate,
-}
-impl Mode {
-    fn from_int(value: i32) -> Self {
-        match value {
-            2 => Mode::Create,
-            1 => Mode::NoCreate,
-            0 => Mode::NoAnalyze,
-            _ => Mode::NoCreate,
-        }
+impl Field {
+    /// A select field's labels with the value paperless stores: the option's id, its position before paperless 2.15.
+    fn options(&self) -> Vec<(String, Value)> {
+        self.extra_data["select_options"].as_array().into_iter().flatten().enumerate().filter_map(|(i, o)| match o {
+            Value::String(label) => Some((label.clone(), Value::from(i))),
+            _ => Some((o["label"].as_str()?.to_string(), o.get("id")?.clone())),
+        }).collect()
     }
 }
-
 
 // Initialize the HTTP client with Paperless API token and base URL
 fn init_paperless_client(token: &str) -> Client {
@@ -100,52 +93,51 @@ fn init_paperless_client(token: &str) -> Client {
         .expect("Failed to build client")
 }
 
-// Refactor the main process into a function for better readability
-fn prompt_and_mode() -> (String, Mode) {
-    let language = config::var("LANGUAGE").unwrap_or_else(|| "EN".to_string()).to_uppercase();
-    let base_prompt;
+const NO_TAGGED_FIELD: &str = "paperless has no custom field `tagged` (type boolean); create it, doclytics marks processed documents with it";
 
-    match language.as_ref() {
-        "DE" => base_prompt = "Bitte ziehe die Metadaten aus dem bereitgestelltem Dokument \
-        und antworte im JSON format. \
-        Die Felder, welche ich brauche sind:\
-         title,topic,sender,recipient,urgency(mit werten entweder n/a oder low oder medium oder high),\
-         date_received(im maschinenlesbarem format),category.\
-         Analysiere das Dokument, um die Werte für diese Felder zu finden und forme die Antwort als JSON-Objekt. \
-         Verwende die wahrscheinlichste Antwort für jedes Feld in der gleichen Sprache wie das Dokument. \
-         Die Antwort sollte nur JSON-Daten enthalten, bei denen die Schlüssel und Werte alle in einfacher Textform \
-         (keine verschachtelten Objekte) vorliegen, um von einem anderen Programm direkt analysiert werden zu können. \
-         Also keine zusätzlichen Texte oder Erklärungen, der Antworttext sollte mit geschweiften Klammern beginnen und enden, \
-         die das JSON-Objekt umfassen ".to_string(),
-        _ => base_prompt = "Please extract metadata\
-        from the provided document and return it in JSON format.\
-        The fields I need are:\
-         title,topic,sender,recipient,urgency(with value either n/a or low or medium or high),\
-         date_received(in machine-readable format),category.\
-          Analyze the document to find the values for these fields and format the response as a \
-          JSON object. Use the most likely answer for each field. \
-          The response should contain only JSON data where the key and values are all in simple string \
-          format(no nested object) for direct parsing by another program. So no additional text or \
-          explanation, no introtext, the answer should start and end with curly brackets \
-          delimiting the json object ".to_string()
-    };
+fn tagged_field(fields: &[Field]) -> Result<u32, String> {
+    fields.iter().find(|f| f.name == "tagged").map(|f| f.id).ok_or_else(|| NO_TAGGED_FIELD.to_string())
+}
 
-    let prompt_base = config::var("BASE_PROMPT").unwrap_or_else(|| base_prompt.to_string());
-
-    let mode_env = config::var("MODE").unwrap_or_else(|| "0".to_string());
-    let mode_int = mode_env.parse::<i32>().unwrap_or(0);
-    (prompt_base, Mode::from_int(mode_int))
+/// Reads paperless's lists and creates the built-in custom fields if asked to.
+async fn prepare_library(client: &Client, base_url: &str, fields: Vec<Field>) -> Result<Library, Box<dyn std::error::Error>> {
+    let mut library = Library::load(client, base_url, fields).await?;
+    let modes = Modes::from_vars(config::var)?;
+    let missing = modes.missing_fields(&library);
+    library.create_fields(client, base_url, missing).await;
+    Ok(library)
 }
 
 async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let fields = query_custom_fields(client, base_url).await?;
-    process_document(client, llm, model, base_url, &fields, id).await
+    let mut library = prepare_library(client, base_url, get_all(client, base_url, "custom_fields").await?).await?;
+    let _ = process_document(client, llm, model, base_url, &mut library, id).await;
+    Ok(())
 }
 
-/// Reads the document fresh, so changes made since the run listed it are kept.
-async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, fields: &Vec<Field>, id: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let (prompt_base, mode) = prompt_and_mode();
+/// Processes one document and logs and counts the outcome; the error is only for the caller to spot an outage.
+async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, library: &mut Library, id: u32) -> Result<(), Box<dyn std::error::Error>> {
+    let errors_before = status::errors_total();
+    match try_document(client, llm, model, base_url, library, id).await {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            status::document_done(errors_before);
+            Ok(())
+        }
+        Err(e) => {
+            slog_scope::error!("Error while processing document {}: {}", id, e);
+            status::document_done(errors_before);
+            Err(e)
+        }
+    }
+}
+
+/// Whether there was something to do. Reads the document fresh, so changes made since the run listed it are kept.
+async fn try_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, library: &mut Library, id: u32) -> Result<bool, Box<dyn std::error::Error>> {
     let model = &LlmConfig::from_vars(config::var).map(|c| c.model).unwrap_or_else(|_| model.to_string());
+    let modes = Modes::from_vars(config::var)?;
+    let blank_config = blank_pages::Config::from_vars(config::var)?;
+    let split_config = split::Config::from_vars(config::var)?;
+    let tagged = tagged_field(&library.fields)?;
     let mut attempt = 1;
     let document = loop {
         match get_document(client, base_url, id).await {
@@ -156,11 +148,25 @@ async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_ur
         attempt += 1;
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     };
-    if is_tagged(&document, fields) {
+    if is_tagged(&document, &library.fields) {
         slog_scope::info!("Document {} is already tagged, skipping", id);
-        return Ok(());
+        return Ok(false);
     }
-    process_documents_batch(&vec![document], llm, model, &prompt_base, client, fields, base_url, mode).await
+    let document = match split::split_if_multiple(client, base_url, llm, model, tagged, &document, split_config).await {
+        split::Outcome::Handled => return Ok(false),
+        split::Outcome::Unchanged => document,
+        split::Outcome::Reread(fresh) => fresh,
+    };
+    slog_scope::trace!("Document Content: {}", document.content);
+    let result = match extract(llm, model, &modes, library, &document).await {
+        Ok(answer) => write_answer(client, base_url, library, tagged, &document, answer).await,
+        Err(e) => {
+            slog_scope::error!("Document {}: no metadata, left untagged: {}", id, e);
+            Ok(())
+        }
+    };
+    blank_pages::remove_blank_pages(client, base_url, &document, blank_config).await;
+    result.map(|_| true)
 }
 
 /// Paperless unreachable or failing, not a problem with one document.
@@ -176,17 +182,21 @@ fn is_tagged(document: &Document, fields: &[Field]) -> bool {
 
 /// Fails when the document list cannot be read in full (nothing is processed then) or paperless goes down during the run, so a scheduled Job shows the run as failed.
 async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_url: &str, filter: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    let fields = query_custom_fields(client, base_url).await?;
-    let has_tagged_field = fields.iter().any(|f| f.name == "tagged");
-    let ids = get_document_ids(client, base_url, filter, has_tagged_field).await
+    let fields: Vec<Field> = get_all(client, base_url, "custom_fields").await?;
+    tagged_field(&fields)?;
+    let ids = get_document_ids(client, base_url, filter, true).await
         .map_err(|e| format!("Error while interacting with paperless, no document processed: {}", e))?;
+    if ids.is_empty() {
+        status::run_finished();
+        return Ok(());
+    }
+    let mut library = prepare_library(client, base_url, fields).await?;
     let mut failures_in_a_row = 0;
     for id in ids {
-        match process_document(client, llm, model, base_url, &fields, id).await {
+        match process_document(client, llm, model, base_url, &mut library, id).await {
             Ok(()) => failures_in_a_row = 0,
-            Err(e) if !is_outage(e.as_ref()) => slog_scope::error!("Error while processing document {}: {}", id, e),
-            Err(e) => {
-                slog_scope::error!("Error while processing document {}: {}", id, e);
+            Err(e) if !is_outage(e.as_ref()) => {}
+            Err(_) => {
                 failures_in_a_row += 1;
                 if failures_in_a_row >= 3 {
                     return Err(format!("{} documents in a row failed, paperless may be down; run stopped, the rest waits for the next one", failures_in_a_row).into());
@@ -198,84 +208,6 @@ async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_u
     Ok(())
 }
 
-async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
-    let tag_mode = create_mode_from_env("DOCLYTICS_TAGS");
-    let doctype_mode = create_mode_from_env("DOCLYTICS_DOCTYPE");
-    let correspondent_mode = create_mode_from_env("DOCLYTICS_CORRESPONDENT");
-    let blank_config = blank_pages::Config::from_vars(config::var)?;
-    let split_config = split::Config::from_vars(config::var)?;
-
-    Ok(for document in documents {
-        if is_tagged(document, fields) {
-            slog_scope::debug!("Document {} is already tagged, skipping", document.id);
-            continue;
-        }
-        let reread;
-        let document = match split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
-            split::Outcome::Handled => continue,
-            split::Outcome::Unchanged => document,
-            split::Outcome::Reread(fresh) => {
-                reread = fresh;
-                &reread
-            }
-        };
-        let errors_before = status::errors_total();
-        slog_scope::trace!("Document Content: {}", document.content);
-        slog_scope::info!("Generate Response with LLM {}", model);
-        slog_scope::debug!("with Prompt: {}", prompt_base);
-
-        generate_response_and_extract_data(llm, &model, &prompt_base, client, &fields, base_url, mode, &document).await;
-        for (field_mode, field_type) in [
-            (tag_mode, PaperlessDefaultFieldType::Tag),
-            (doctype_mode, PaperlessDefaultFieldType::DocumentType),
-            (correspondent_mode, PaperlessDefaultFieldType::Correspondent),
-        ] {
-            if matches!(field_mode, Mode::NoAnalyze) {
-                continue;
-            }
-            match get_default_fields(client, base_url, field_type).await {
-                Ok(default_fields) => {
-                    if let Some(err) = extract_default_fields(llm, &model, &prompt_base, client, &default_fields, base_url, &document, field_mode, field_type).await {
-                        slog_scope::error!("Error while getting {}: {:?}", field_type.to_string(), err);
-                    }
-                }
-                Err(e) => slog_scope::error!("Error while interacting with paperless: {}", e),
-            }
-        }
-        blank_pages::remove_blank_pages(client, base_url, &document, blank_config).await;
-        status::document_done(errors_before);
-    })
-}
-
-async fn generate_response_and_extract_data(llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode, document: &Document) {
-    let prompt = format!("{} {}", prompt_base, document.content);
-
-    match generate_response(llm, &model.to_string(), prompt).await {
-        Ok(res) => {
-            // Log the response from the generate_response call
-            slog_scope::debug!("LLM Response: {}", res);
-
-            match extract_json_object(&res) {
-                Ok(json_str) => {
-                    // Log successful JSON extraction
-                    slog_scope::debug!("Extracted JSON Object: {}", json_str);
-
-                    match serde_json::from_str(&json_str) {
-                        Ok(json) => update_document_fields(client, document, &fields, &json, base_url, mode).await.unwrap_or_default(), //TODO: Fix unwrap
-                        Err(e) => {
-                            slog_scope::error!("Error parsing llm response json {}", e.to_string());
-                            slog_scope::debug!("JSON String was: {}", &json_str);
-                        }
-                    }
-                }
-                Err(e) => slog_scope::error!("{}", e),
-            }
-        }
-        Err(e) => {
-            slog_scope::error!("Error generating llm response: {}", e);
-        }
-    }
-}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = config::load() {
@@ -300,9 +232,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    if let Err(e) = blank_pages::Config::from_vars(config::var).and(split::Config::from_vars(config::var)) {
+    if let Err(e) = Modes::from_vars(config::var).map(|_| ()).and(blank_pages::Config::from_vars(config::var).map(|_| ())).and(split::Config::from_vars(config::var).map(|_| ())) {
         eprintln!("Error: {}", e);
         std::process::exit(1);
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(command) = args.first() {
+        if command != "eval" {
+            eprintln!("Error: unknown command {:?}; run doclytics without arguments, or doclytics eval", command);
+            std::process::exit(1);
+        }
+        return eval::run(&args[1..], &client, &llm, &model, &base_url).await;
     }
 
     let filter = config::var("PAPERLESS_FILTER").filter(|f| !f.trim().is_empty());
@@ -341,45 +282,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn extract_json_object(input: &str) -> Result<String, String> {
-    let mut brace_count = 0;
-    let mut json_start = None;
-    let mut json_end = None;
-
-    for (i, c) in input.chars().enumerate() {
-        match c {
-            '{' | '[' => {
-                if brace_count == 0 {
-                    json_start = Some(i);
-                }
-                brace_count += 1;
-            }
-            '}' | ']' => {
-                brace_count -= 1;
-                if brace_count == 0 {
-                    json_end = Some(i);
-                    break; // Found the complete JSON object
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if let (Some(start), Some(end)) = (json_start, json_end) {
-        slog_scope::debug!("{}", input.substring(start, end + 1));
-        Ok(input.substring(start, end + 1).to_string())
-    } else {
-        let error_msg = "No JSON object found in the response!".to_string();
-        slog_scope::debug!("{}", error_msg);
-        Err(error_msg)
-    }
-}
-
-fn create_mode_from_env(env_key: &str) -> Mode {
-    let mode_env = config::var(env_key).unwrap_or_else(|| "1".to_string());
-    let mode_int = mode_env.parse::<i32>().unwrap_or(1);
-    Mode::from_int(mode_int)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,27 +319,66 @@ mod tests {
         assert_eq!(requests.iter().filter(|r| r.contains("page=2")).count(), 3, "the list is read again before the run fails");
     }
 
-    #[test]
-    fn test_extract_json_object() {
-        let json_str = "Some text before JSON object {\"key\": \"value\"} Some text after";
-        assert_eq!(
-            extract_json_object(json_str).unwrap(),
-            "{\"key\": \"value\"}"
-        );
+    /// Two documents: one LLM call and one update each, paperless's lists read once, a new tag created once and reused.
+    #[tokio::test]
+    async fn a_document_costs_one_llm_call_and_one_update() {
+        use axum::http::{Method, Uri};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        let requests: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let log = requests.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                log.lock().unwrap().push((format!("{} {}", method, uri.path()), body.clone()));
+                let list = |results: Value| json!({"count": 1, "next": null, "previous": null, "results": results});
+                axum::Json(match (method.as_str(), uri.path()) {
+                    ("GET", "/api/custom_fields/") => list(json!([{"id": 1, "name": "tagged", "data_type": "boolean"}, {"id": 2, "name": "due", "data_type": "date"}])),
+                    ("GET", "/api/documents/") => list(json!([{"id": 7}, {"id": 8}])),
+                    ("GET", "/api/document_types/") => list(json!([{"id": 20, "name": "Invoice"}])),
+                    ("GET", "/api/tags/" | "/api/correspondents/") => list(json!([])),
+                    ("POST", "/api/tags/") => json!({"id": 30, "name": body["name"]}),
+                    ("POST", "/v1/chat/completions") => json!({"choices": [{"message": {"content": json!({"title": "Bill", "custom_fields": {"due": "2026-03-01"}, "tags": ["Power"], "document_type": "Invoice", "correspondent": "ACME"}).to_string()}}]}),
+                    ("GET", path) => json!({
+                        "id": path.trim_matches('/').rsplit('/').next().unwrap().parse::<u32>().unwrap(), "correspondent": null, "document_type": null, "storage_path": null,
+                        "title": "scan", "content": "text", "created": "", "created_date": null, "modified": "", "added": "", "archive_serial_number": null,
+                        "original_file_name": null, "archived_file_name": null, "owner": null, "notes": [], "tags": [4], "user_can_change": true, "custom_fields": []
+                    }),
+                    _ => json!({}),
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let llm = LlmClient::new(&LlmConfig::from_vars(|k| (k == "LLM_BASE_URL").then(|| format!("{}/v1", base_url))).unwrap());
+        let client = Client::new();
+        let modes = Modes::from_vars(|k| (k == "DOCLYTICS_EXTRACT_TAGS").then(|| "create".to_string())).unwrap();
+        let mut library = prepare_library(&client, &base_url, get_all(&client, &base_url, "custom_fields").await.unwrap()).await.unwrap();
 
-        let json_array_str = "Some text before JSON array [1,2,3] Some text after";
-        assert_eq!(
-            extract_json_object(json_array_str).unwrap(),
-            "[1,2,3]"
-        );
+        for id in [7, 8] {
+            let document = get_document(&client, &base_url, id).await.unwrap();
+            let answer = extract(&llm, "m", &modes, &library, &document).await.unwrap();
+            write_answer(&client, &base_url, &mut library, 1, &document, answer).await.unwrap();
+        }
 
-        let empty_json_str = "No JSON object or array here";
-        assert!(extract_json_object(empty_json_str).is_err());
+        let requests = requests.lock().unwrap();
+        let count = |request: &str| requests.iter().filter(|(r, _)| r == request).count();
+        assert_eq!(count("POST /v1/chat/completions"), 2);
+        assert_eq!(count("POST /api/tags/"), 1);
+        for list in ["custom_fields", "tags", "document_types", "correspondents"] {
+            assert_eq!(count(&format!("GET /api/{}/", list)), 1, "{}", list);
+        }
+        for id in [7, 8] {
+            let updates: Vec<&Value> = requests.iter().filter(|(r, _)| *r == format!("PATCH /api/documents/{}/", id)).map(|(_, b)| b).collect();
+            assert_eq!(updates, vec![&json!({"title": "Bill", "tags": [4, 30], "document_type": 20, "custom_fields": [{"field": 1, "value": true}, {"field": 2, "value": "2026-03-01"}]})]);
+        }
     }
 
     #[test]
     fn test_is_tagged() {
-        let fields = vec![Field { id: 3, name: "tagged".into(), data_type: "boolean".into() }];
+        let fields = vec![Field { id: 3, name: "tagged".into(), data_type: "boolean".into(), extra_data: Value::Null }];
         let mut doc: Document = serde_json::from_value(serde_json::json!({
             "id": 1, "correspondent": null, "document_type": null, "storage_path": null, "title": "t",
             "content": "", "created": "", "created_date": null, "modified": "", "added": "",

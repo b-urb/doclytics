@@ -10,7 +10,7 @@ Set Padding 16
 Set TypingSpeed 40ms
 
 Hide
-Type "export PS1='$ ' PATH=$PWD/../target/release:$PATH DOCLYTICS_TAGS=0 DOCLYTICS_DOCTYPE=0 DOCLYTICS_CORRESPONDENT=0" Enter
+Type "export PS1='$ ' PATH=$PWD/../target/release:$PATH DOCLYTICS_EXTRACT_TAGS=off DOCLYTICS_EXTRACT_DOCUMENT_TYPE=off DOCLYTICS_EXTRACT_CORRESPONDENT=off" Enter
 Type 'eval "$(./setup.sh)" && clear' Enter
 Sleep 3s
 Show

@@ -3,8 +3,9 @@ use serde_json::Value;
 use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
-use crate::paperless::{add_note, get_document, split_document, update_document_fields, wait_for_task, TaskStatus};
-use crate::{extract_json_object, Document, Field, Mode};
+use crate::extract::first_json;
+use crate::paperless::{add_note, get_document, mark_tagged, split_document, wait_for_task, TaskStatus};
+use crate::Document;
 
 const MAX_PAGES: usize = 30;
 const PAGE_EXCERPT_CHARS: usize = 1500;
@@ -67,8 +68,7 @@ pub fn prompt(texts: &[String]) -> String {
 }
 
 pub fn page_groups(answer: &str, page_count: usize) -> Result<Vec<Vec<u32>>, String> {
-    let json = extract_json_object(answer)?;
-    let groups: Vec<Vec<u32>> = serde_json::from_str(&json).map_err(|e| format!("not an array of page number arrays: {}", e))?;
+    let groups: Vec<Vec<u32>> = serde_json::from_value(first_json(answer)?).map_err(|e| format!("not an array of page number arrays: {}", e))?;
     let pages: Vec<u32> = groups.iter().flatten().copied().collect();
     if groups.iter().any(|g| g.is_empty()) || pages != (1..=page_count as u32).collect::<Vec<_>>() {
         return Err(format!("groups {:?} do not cover pages 1-{} once each and in order", groups, page_count));
@@ -91,7 +91,7 @@ pub fn is_split_part(document: &Document) -> bool {
 }
 
 /// Marks the original tagged from a fresh read, so changes made while waiting for the split are kept.
-async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: u32, delete_original: bool) {
+async fn tag_original(client: &Client, base_url: &str, tagged: u32, id: u32, delete_original: bool) {
     let fresh = match get_document(client, base_url, id).await {
         Ok(fresh) => fresh,
         Err(e) if delete_original && e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) => return,
@@ -100,7 +100,7 @@ async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: 
             return;
         }
     };
-    if let Err(e) = update_document_fields(client, &fresh, fields, &Default::default(), base_url, Mode::NoCreate).await {
+    if let Err(e) = mark_tagged(client, base_url, tagged, &fresh).await {
         slog_scope::error!("Document {}: split, but marking it tagged failed; a later run processes it without splitting: {}", id, e);
     }
 }
@@ -112,7 +112,7 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 
-pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient, model: &str, fields: &Vec<Field>, document: &Document, config: Config) -> Outcome {
+pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient, model: &str, tagged: u32, document: &Document, config: Config) -> Outcome {
     if config.split == Action::Off || document.page_count.unwrap_or(0) < 2 {
         return Outcome::Unchanged;
     }
@@ -143,7 +143,7 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         return Outcome::Unchanged;
     }
     let Some(texts) = read_pages(client, base_url, document, "split check").await else { return Outcome::Unchanged };
-    let answer = match generate_response(llm, &model.to_string(), prompt(&texts)).await {
+    let answer = match generate_response(llm, model, None, &prompt(&texts), None).await {
         Ok(answer) => answer,
         Err(e) => {
             slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
@@ -192,7 +192,7 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
     };
     match status {
         TaskStatus::Done => {
-            tag_original(client, base_url, fields, id, config.delete_original).await;
+            tag_original(client, base_url, tagged, id, config.delete_original).await;
             Outcome::Handled
         }
         TaskStatus::Failed(e) => {

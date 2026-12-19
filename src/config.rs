@@ -7,20 +7,51 @@ pub const KEYS: &[&str] = &[
     "PAPERLESS_TOKEN", "PAPERLESS_BASE_URL", "PAPERLESS_FILTER",
     "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "LLM_REASONING_EFFORT",
     "OLLAMA_HOST", "OLLAMA_PORT", "OLLAMA_SECURE_ENDPOINT", "OLLAMA_MODEL",
-    "BASE_PROMPT", "LANGUAGE", "LOG_LEVEL", "MODE",
-    "DOCLYTICS_TAGS", "DOCLYTICS_DOCTYPE", "DOCLYTICS_CORRESPONDENT", "DOCLYTICS_ZDR",
+    "LLM_TEMPERATURE", "LLM_CONTEXT",
+    "BASE_PROMPT", "LANGUAGE", "LOG_LEVEL", "DOCLYTICS_ZDR",
+    "DOCLYTICS_EXTRACT_CUSTOM_FIELDS", "DOCLYTICS_EXTRACT_FIELDS", "DOCLYTICS_EXTRACT_TAGS",
+    "DOCLYTICS_EXTRACT_DOCUMENT_TYPE", "DOCLYTICS_EXTRACT_CORRESPONDENT",
     "DOCLYTICS_WEBHOOK_TOKEN", "DOCLYTICS_PORT", "DOCLYTICS_UI_AUTH",
     "DOCLYTICS_REMOVE_BLANK_PAGES", "DOCLYTICS_BLANK_PAGE_THRESHOLD",
     "DOCLYTICS_SPLIT_DOCUMENTS", "DOCLYTICS_SPLIT_DELETE_ORIGINAL",
 ];
 
-pub const EDITABLE: &[&str] = &["BASE_PROMPT", "LLM_MODEL", "MODE", "DOCLYTICS_TAGS", "DOCLYTICS_DOCTYPE", "DOCLYTICS_CORRESPONDENT"];
-const MODE_KEYS: &[&str] = &["MODE", "DOCLYTICS_TAGS", "DOCLYTICS_DOCTYPE", "DOCLYTICS_CORRESPONDENT"];
+pub const MODE_KEYS: &[&str] = &["DOCLYTICS_EXTRACT_CUSTOM_FIELDS", "DOCLYTICS_EXTRACT_TAGS", "DOCLYTICS_EXTRACT_DOCUMENT_TYPE", "DOCLYTICS_EXTRACT_CORRESPONDENT"];
+pub const EDITABLE: &[&str] = &["BASE_PROMPT", "LLM_MODEL", "DOCLYTICS_EXTRACT_CUSTOM_FIELDS", "DOCLYTICS_EXTRACT_TAGS", "DOCLYTICS_EXTRACT_DOCUMENT_TYPE", "DOCLYTICS_EXTRACT_CORRESPONDENT"];
+
+/// Settings of version 2 and what replaced them.
+const REPLACED: &[(&str, &str)] = &[
+    ("MODE", "DOCLYTICS_EXTRACT_CUSTOM_FIELDS"),
+    ("DOCLYTICS_TAGS", "DOCLYTICS_EXTRACT_TAGS"),
+    ("DOCLYTICS_DOCTYPE", "DOCLYTICS_EXTRACT_DOCUMENT_TYPE"),
+    ("DOCLYTICS_CORRESPONDENT", "DOCLYTICS_EXTRACT_CORRESPONDENT"),
+];
+
+/// Keys with this prefix sit in the file's `[extract]` table, the others at its top level.
+const EXTRACT: &str = "DOCLYTICS_EXTRACT_";
+
+fn file_key(key: &str) -> (Option<&'static str>, String) {
+    match key.strip_prefix(EXTRACT) {
+        Some(name) => (Some("extract"), name.to_lowercase()),
+        None => (None, key.to_lowercase()),
+    }
+}
+
+fn replaced(key: &str) -> Option<String> {
+    let (_, new) = REPLACED.iter().find(|(old, _)| *old == key)?;
+    Some(format!("{} was removed in version 3: set {} to off, existing or create instead (environment variable, or {} under [extract] in the config file)", key, new, file_key(new).1))
+}
+
+fn check_env(env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let old: Vec<String> = REPLACED.iter().filter(|(key, _)| env(key).is_some_and(|v| !v.is_empty())).filter_map(|(key, _)| replaced(key)).collect();
+    if old.is_empty() { Ok(()) } else { Err(old.join("\n")) }
+}
 
 static FILE: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
 static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn load() -> Result<(), String> {
+    check_env(|k| env::var(k).ok())?;
     let explicit = env::var("DOCLYTICS_CONFIG").ok().filter(|p| !p.is_empty());
     let path = explicit.clone().unwrap_or_else(|| "doclytics.toml".to_string());
     let values = match std::fs::read_to_string(&path) {
@@ -70,11 +101,21 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
         }
         let value = value.replace("\r\n", "\n");
         let value = if *key == "BASE_PROMPT" { value } else { value.trim().to_string() };
-        if MODE_KEYS.contains(key) && !matches!(value.as_str(), "" | "0" | "1" | "2") {
-            return Err(format!("{} must be 0, 1 or 2, got {:?}", key.to_lowercase(), value));
+        if MODE_KEYS.contains(key) {
+            crate::extract::mode(key, Some(&value))?;
         }
-        let name = key.to_lowercase();
-        let active = lines.iter().position(|l| line_key(l) == Some((&name, false)));
+        let (section, name) = file_key(key);
+        let find = |lines: &[String], commented: bool| {
+            let mut current = None;
+            lines.iter().position(|l| {
+                if let Some(table) = table_header(l) {
+                    current = Some(table.to_string());
+                    return false;
+                }
+                current.as_deref() == section && line_key(l) == Some((&name, commented))
+            })
+        };
+        let active = find(&lines, false);
         if value.trim().is_empty() {
             if let Some(i) = active {
                 lines.remove(i);
@@ -82,11 +123,18 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
             expected.remove(*key);
             continue;
         }
-        let rendered = if MODE_KEYS.contains(key) { value.clone() } else { serde_json::to_string(&value).map_err(|e| e.to_string())? };
-        let line = format!("{} = {}", name, rendered);
-        match active.or_else(|| lines.iter().position(|l| line_key(l) == Some((&name, true)))) {
+        let line = format!("{} = {}", name, serde_json::to_string(&value).map_err(|e| e.to_string())?);
+        match active.or_else(|| find(&lines, true)) {
             Some(i) => lines[i] = line,
-            None => lines.push(line),
+            None => {
+                let header = lines.iter().position(|l| table_header(l) == Some("extract"));
+                match (section, header) {
+                    (None, Some(i)) => lines.insert(i, line),
+                    (None, None) => lines.push(line),
+                    (Some(_), Some(i)) => lines.insert(i + 1, line),
+                    (Some(table), None) => lines.extend([String::new(), format!("[{}]", table), line]),
+                }
+            }
         }
         expected.insert(key.to_string(), value);
     }
@@ -97,6 +145,11 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
         return Err("the file's layout (a multi-line value?) prevents this edit; change it by hand".to_string());
     }
     Ok((new_text, after))
+}
+
+fn table_header(line: &str) -> Option<&str> {
+    let (name, rest) = line.trim().strip_prefix('[')?.split_once(']')?;
+    (rest.trim().is_empty() || rest.trim_start().starts_with('#')).then_some(name.trim())
 }
 
 fn line_key(line: &str) -> Option<(&str, bool)> {
@@ -112,19 +165,39 @@ fn line_key(line: &str) -> Option<(&str, bool)> {
 
 pub fn parse(text: &str) -> Result<HashMap<String, String>, String> {
     let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
-    table.into_iter().map(|(key, value)| {
-        let name = key.to_uppercase();
-        if !KEYS.contains(&name.as_str()) || key != key.to_lowercase() {
-            return Err(format!("unknown key {:?}", key));
+    let mut values = HashMap::new();
+    for (key, value) in table {
+        match value {
+            toml::Value::Table(extract) if key == "extract" => {
+                for (key, value) in extract {
+                    insert(&mut values, &format!("extract.{}", key), format!("{}{}", EXTRACT, key.to_uppercase()), &key, value)?;
+                }
+            }
+            value if key.to_uppercase().starts_with(EXTRACT) => {
+                return Err(format!("{}: in the file this is {} = {} under [extract]", key, key[EXTRACT.len()..].to_lowercase(), value));
+            }
+            value => insert(&mut values, &key, key.to_uppercase(), &key, value)?,
         }
-        let value = match value {
-            toml::Value::String(s) => s,
-            toml::Value::Integer(i) => i.to_string(),
-            toml::Value::Boolean(b) => b.to_string(),
-            other => return Err(format!("{}: expected a string, integer or boolean, got {}", key, other.type_str())),
-        };
-        Ok((name, value))
-    }).collect()
+    }
+    Ok(values)
+}
+
+fn insert(values: &mut HashMap<String, String>, shown: &str, name: String, key: &str, value: toml::Value) -> Result<(), String> {
+    if let Some(message) = replaced(&name) {
+        return Err(message);
+    }
+    if !KEYS.contains(&name.as_str()) || key != key.to_lowercase() {
+        return Err(format!("unknown key {:?}", shown));
+    }
+    let value = match value {
+        toml::Value::String(s) => s,
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) => f.to_string(),
+        toml::Value::Boolean(b) => b.to_string(),
+        other => return Err(format!("{}: expected a string, number or boolean, got {}", shown, other.type_str())),
+    };
+    values.insert(name, value);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,23 +247,43 @@ mod tests {
     }
 
     #[test]
+    fn extract_table_maps_to_its_variables() {
+        let file = parse("llm_model = \"m\"\n[extract]\ntags = \"create\"\n").unwrap();
+        assert_eq!(file["DOCLYTICS_EXTRACT_TAGS"], "create");
+        assert!(parse("[extract]\ntag = \"create\"").unwrap_err().contains("extract.tag"));
+        assert!(parse("doclytics_extract_tags = \"off\"").unwrap_err().contains("under [extract]"));
+    }
+
+    #[test]
+    fn replaced_settings_name_their_successor() {
+        assert!(check_env(|_| None).is_ok());
+        assert!(check_env(|k| (k == "MODE").then(String::new)).is_ok(), "empty counts as unset");
+        let error = check_env(|k| ["MODE", "DOCLYTICS_DOCTYPE"].contains(&k).then(|| "2".to_string())).unwrap_err();
+        assert!(error.contains("DOCLYTICS_EXTRACT_CUSTOM_FIELDS") && error.contains("DOCLYTICS_EXTRACT_DOCUMENT_TYPE"), "{}", error);
+        assert!(parse("doclytics_tags = 1").unwrap_err().contains("DOCLYTICS_EXTRACT_TAGS"));
+    }
+
+    #[test]
     fn edits_keep_comments_and_other_keys() {
-        let text = "# my config\npaperless_token = \"t\"\nmode = 1\n# llm_model = \"x\"\nbase_prompt = \"old\"\n";
-        let edits = [("LLM_MODEL", "a/b".to_string()), ("MODE", " 2 ".to_string()), ("BASE_PROMPT", "line \"1\"\r\nline 2".to_string()), ("DOCLYTICS_TAGS", "0".to_string())];
+        let text = "# my config\npaperless_token = \"t\"\n# llm_model = \"x\"\nbase_prompt = \"old\"\n\n[extract] # what to fill\n# tags = \"existing\"\ncorrespondent = \"off\"\n";
+        let edits = [("LLM_MODEL", "a/b".to_string()), ("DOCLYTICS_EXTRACT_TAGS", " create ".to_string()), ("BASE_PROMPT", "line \"1\"\r\nline 2".to_string()), ("DOCLYTICS_EXTRACT_DOCUMENT_TYPE", "off".to_string()), ("DOCLYTICS_EXTRACT_CORRESPONDENT", "".to_string())];
         let (out, values) = edit(text, &edits).unwrap();
-        assert_eq!(out, "# my config\npaperless_token = \"t\"\nmode = 2\nllm_model = \"a/b\"\nbase_prompt = \"line \\\"1\\\"\\nline 2\"\ndoclytics_tags = 0\n");
+        assert_eq!(out, "# my config\npaperless_token = \"t\"\nllm_model = \"a/b\"\nbase_prompt = \"line \\\"1\\\"\\nline 2\"\n\n[extract] # what to fill\ndocument_type = \"off\"\ntags = \"create\"\n");
         assert_eq!(values["BASE_PROMPT"], "line \"1\"\nline 2");
-        assert_eq!(values["PAPERLESS_TOKEN"], "t");
+        assert_eq!(values["DOCLYTICS_EXTRACT_TAGS"], "create");
         let (out, values) = edit(&out, &[("BASE_PROMPT", String::new())]).unwrap();
         assert!(!out.contains("base_prompt") && !values.contains_key("BASE_PROMPT"));
+        let (out, _) = edit("log_level = \"info\"", &[("DOCLYTICS_EXTRACT_TAGS", "off".to_string()), ("LLM_MODEL", "m".to_string())]).unwrap();
+        assert_eq!(out, "log_level = \"info\"\n\nllm_model = \"m\"\n[extract]\ntags = \"off\"\n");
     }
 
     #[test]
     fn rejects_bad_edits() {
-        assert!(edit("", &[("MODE", "3".to_string())]).unwrap_err().contains("0, 1 or 2"));
+        assert!(edit("", &[("DOCLYTICS_EXTRACT_TAGS", "2".to_string())]).unwrap_err().contains("off, existing or create"));
         assert!(edit("", &[("PAPERLESS_TOKEN", "x".to_string())]).is_err());
         let multiline = "base_prompt = \"\"\"\nold\n\"\"\"\n";
         assert!(edit(multiline, &[("BASE_PROMPT", "new".to_string())]).is_err());
+        assert!(edit("extract = { tags = \"off\" }", &[("DOCLYTICS_EXTRACT_TAGS", "create".to_string())]).is_err());
     }
 
     #[test]

@@ -1,37 +1,66 @@
-use std::collections::HashMap;
-use std::fmt;
-use std::fmt::Debug;
 use reqwest::Client;
 use serde::de::{DeserializeOwned, StdError};
-use serde_json::{Map, Value};
-use crate::{CustomField, Document, Field, Mode, Response};
-use serde::{Deserialize, Serialize};
-use crate::util::normalize_string;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use crate::extract::{Answer, DefaultField};
+use crate::{CustomField, Document, Field, Response};
 
-#[derive(Clone, Copy)]
-pub enum PaperlessDefaultFieldType {
-    Tag,
-    DocumentType,
-    Correspondent,
+#[derive(Deserialize, Debug, Clone)]
+pub struct Named {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub is_inbox_tag: bool,
 }
 
-impl PaperlessDefaultFieldType {
-    pub fn to_string(self) -> &'static str {
-        match self {
-            PaperlessDefaultFieldType::Tag => "tags",
-            PaperlessDefaultFieldType::DocumentType => "document_types",
-            PaperlessDefaultFieldType::Correspondent => "correspondents",
+/// Paperless's custom fields, tags, document types and correspondents: read once per run, extended when doclytics creates one.
+pub struct Library {
+    pub fields: Vec<Field>,
+    pub tags: Vec<Named>,
+    pub document_types: Vec<Named>,
+    pub correspondents: Vec<Named>,
+}
+
+impl Library {
+    pub async fn load(client: &Client, base_url: &str, fields: Vec<Field>) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut tags: Vec<Named> = get_all(client, base_url, "tags").await?;
+        // The inbox tag marks unread documents; it says nothing about the content.
+        tags.retain(|t| !t.is_inbox_tag);
+        Ok(Library {
+            fields,
+            tags,
+            document_types: get_all(client, base_url, "document_types").await?,
+            correspondents: get_all(client, base_url, "correspondents").await?,
+        })
+    }
+
+    pub async fn create_fields(&mut self, client: &Client, base_url: &str, missing: Vec<&DefaultField>) {
+        for field in missing {
+            slog_scope::info!("Creating custom field {} ({})", field.name, field.data_type);
+            match create::<Field>(client, base_url, "custom_fields", &default_field_body(field)).await {
+                Ok(created) => self.fields.push(created),
+                Err(e) => slog_scope::error!("Creating custom field {} failed, left out: {}", field.name, e),
+            }
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DefaultField {
-    #[serde(skip_serializing_if = "Option::is_none")] // Skip `id` if it's None
-    id: Option<u32>,
-    slug: String,
-    name: String,
-    matching_algorithm: u8,
+pub fn default_field_body(field: &DefaultField) -> Value {
+    let mut body = json!({"name": field.name, "data_type": field.data_type});
+    if !field.options.is_empty() {
+        body["extra_data"] = json!({"select_options": field.options.iter().map(|o| json!({"label": o})).collect::<Vec<_>>()});
+    }
+    body
+}
+
+fn normalize(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// The entry with this name, else the one that differs only in case, spaces or punctuation.
+pub fn find<'a>(names: &'a [Named], name: &str) -> Option<&'a Named> {
+    let wanted = normalize(name);
+    names.iter().find(|n| n.name == name).or_else(|| names.iter().find(|n| !wanted.is_empty() && normalize(&n.name) == wanted))
 }
 
 /// Paperless's full-text search cannot read custom fields, so untagged documents are asked for with a field query.
@@ -183,280 +212,99 @@ pub async fn wait_for_task(client: &Client, base_url: &str, task_id: &str, timeo
     }
 }
 
-pub async fn query_custom_fields(
-    client: &Client,
-    base_url: &str,
-) -> Result<Vec<Field>, Box<dyn std::error::Error>> {
-    slog_scope::info!("Fetching custom fields from paperless at {}", base_url);
-    let res = client
-        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("page_size", "100000")])?)
-        .send()
-        .await?;
-
-    let response_result = res.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::debug!("Response from server while fetching documents: {}", body);
-
-            // Remove the "Document content: " prefix
-            let json = body.trim_start_matches("Field: ");
-            let data: Result<Response<Field>, _> = serde_json::from_str(json);
-            match data {
-                Ok(data) => {
-                    slog_scope::info!("Fields: {:?}", data.results);
-                    Ok(data.results)
-                }
-                Err(e) => {
-                    let column = e.column();
-                    let start = (column as isize - 30).max(0) as usize;
-                    let end = (column + 30).min(json.len());
-                    slog_scope::error!("Error occured parsing custom fields: {}", e);
-                    slog_scope::error!("Error at column {}: {}", column, &json[start..end]);
-                    slog_scope::debug!("Error occured in json {}", &json);
-                    Err(e.into())
-                }
-            }
-        }
-        Err(e) => {
-            slog_scope::error!("Error retrieving custom fields: {}", e);
-            Err(e.into())
-        }
-    }
+/// All entries of a paperless list endpoint; 100000 is paperless's largest page size.
+pub async fn get_all<T: DeserializeOwned>(client: &Client, base_url: &str, endpoint: &str) -> Result<Vec<T>, Box<dyn std::error::Error>> {
+    let url = reqwest::Url::parse_with_params(&format!("{}/api/{}/", base_url, endpoint), &[("page_size", "100000")])?;
+    let body = client.get(url).send().await?.error_for_status()?.text().await?;
+    let list: Response<T> = serde_json::from_str(&body).map_err(|e| {
+        slog_scope::debug!("Unreadable {} list: {}", endpoint, body);
+        format!("cannot read paperless's {} list: {}", endpoint, e)
+    })?;
+    slog_scope::debug!("Read {} {} from paperless", list.results.len(), endpoint);
+    Ok(list.results)
 }
 
-pub async fn get_default_fields(
-    client: &Client,
-    base_url: &str,
-    endpoint: PaperlessDefaultFieldType,
-) -> Result<Vec<DefaultField>, Box<dyn std::error::Error>>
-{
-    slog_scope::info!("Fetching custom fields from paperless at {}", base_url);
-    let res = client
-        .get(format!("{}/api/{}/", base_url, endpoint.to_string()))
-        .send()
-        .await?;
-
-    let response_result = res.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::debug!("Response from server while fetching documents: {}", body);
-
-            // Remove the "Field: " prefix if necessary
-            let json = body.trim_start_matches("Field: ");
-            let data: Result<Response<DefaultField>, _> = serde_json::from_str(json);
-            match data {
-                Ok(data) => {
-                    slog_scope::info!("{}: {:?}", endpoint.to_string(), data.results);
-                    Ok(data.results)
-                }
-                Err(e) => {
-                    let column = e.column();
-                    let start = (column as isize - 30).max(0) as usize;
-                    let end = (column + 30).min(json.len());
-                    slog_scope::error!("Error occurred parsing custom fields: {}", e);
-                    slog_scope::error!("Error at column {}: {}", column, &json[start..end]);
-                    slog_scope::debug!("Error occurred in json {}", &json);
-                    Err(e.into())
-                }
-            }
-        }
-        Err(e) => {
-            slog_scope::error!("Error retrieving custom fields: {}", e);
-            Err(e.into())
-        }
+async fn create<T: DeserializeOwned>(client: &Client, base_url: &str, endpoint: &str, body: &Value) -> Result<T, Box<dyn std::error::Error>> {
+    let response = client.post(format!("{}/api/{}/", base_url, endpoint)).json(body).send().await?;
+    if let Err(e) = response.error_for_status_ref() {
+        return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
     }
-}
-pub async fn update_document_fields(
-    client: &Client,
-    document: &Document,
-    fields: &Vec<Field>,
-    metadata: &HashMap<String, Option<Value>>,
-    base_url: &str,
-    mode: Mode,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut custom_fields = Vec::new();
-
-    // Use `if let` to conditionally execute code if the 'tagged' field is found.
-    let field = match fields.iter().find(|&f| f.name == "tagged") {
-        Some(field) => field,
-        None => {
-            slog_scope::error!("{} field not found in the provided fields.", "'tagged'");
-            return Err(Box::new(fmt::Error::default())); // Use a standard library error type like fmt::Error.
-        }
-    };
-
-    let tagged_field = CustomField {
-        field: field.id,
-        value: Some(serde_json::json!(true)),
-    };
-
-    // Add this tagged_field to your custom_fields collection or use it as needed.
-    custom_fields.push(tagged_field);
-
-    let mut entries: Vec<_> = metadata.iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    for (key, value) in entries {
-        if key == "title" || key.eq_ignore_ascii_case("tagged") {
-            continue;
-        }
-
-        if let Some(field) = fields.iter().find(|f| f.name == *key) {
-            let custom_field = convert_field_to_custom_field(value, field);
-            custom_fields.push(custom_field);
-        } else {
-            if matches!(mode, Mode::Create) {
-                // `fields` is read once per run: a field created for an earlier document is only in paperless.
-                match find_custom_field(client, base_url, key).await {
-                    Ok(Some(field)) => {
-                        custom_fields.push(convert_field_to_custom_field(value, &field));
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        slog_scope::error!("Error looking up custom field {}: {}, skipping...", key, e);
-                        continue;
-                    }
-                }
-                slog_scope::info!("Creating field: {}", key);
-                let create = |data_type: &str| CreateField { name: key.clone(), data_type: data_type.to_string(), default_value: None };
-                // longtext has no length limit; older paperless versions only know string.
-                let created = match create_custom_field(client, &create("longtext"), base_url).await {
-                    Err(e) if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::BAD_REQUEST) => {
-                        slog_scope::warn!("Creating {} as longtext failed ({}), trying string", key, e);
-                        create_custom_field(client, &create("string"), base_url).await
-                    }
-                    other => other,
-                };
-                match created
-                {
-                    Ok(new_field) => {
-                        let custom_field = convert_field_to_custom_field(value, &new_field);
-                        custom_fields.push(custom_field)
-                    }
-                    Err(e) => {
-                        slog_scope::error!("Error: {} creating custom field: {}, skipping...",e, key)
-                    }
-                }
-            }
-        }
-    }
-    // One entry per field: keys differing only in case resolve to the same field, and `tagged` (first) wins.
-    let mut seen = std::collections::HashSet::new();
-    custom_fields.retain(|c| seen.insert(c.field));
-
-    let mut payload = serde_json::Map::new();
-
-    payload.insert("custom_fields".to_string(), serde_json::json!(merge_custom_fields(&document.custom_fields, custom_fields)));
-    if let Some(value) = metadata.get("title").and_then(|v| v.as_ref().and_then(|v| v.as_str())) {
-        payload.insert("title".to_string(), serde_json::json!(value));
-    }
-    if payload.is_empty() {
-        slog_scope::warn!("{}", "payload is empty, not updating fields");
-        return Err(Box::new(fmt::Error::default())); // Use a standard library error type like fmt::Error.
-    }
-    let document_id = document.id;
-    let url = format!("{}/api/documents/{}/", base_url, document_id);
-    slog_scope::info!("Updating document with ID: {}", document_id);
-    slog_scope::debug!("Request Payload: {}", map_to_string(&payload));
-
-    for (key, value) in &payload {
-        slog_scope::debug!("{}: {}", key, value);
-    }
-    let res = client.patch(&url).json(&payload).send().await?;
-    let response_result = res.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("{}", body);
-            slog_scope::info!("Document with ID: {} successfully updated", document_id);
-            Ok(())
-        }
-        Err(e) => {
-            slog_scope::error!("Error while updating document fields: {}", e);
-            Err(e.into())
-        }
-    }
+    Ok(serde_json::from_str(&response.text().await?)?)
 }
 
-/// This function update the default fields like tags, correspondents and document_types in paperless
-/// it is checked if a field exists on the server and if not, it is created
-/// 
-pub async fn update_document_default_fields(
-    client: &Client,
-    document: &Document,
-    fields: &Vec<DefaultField>,
-    data: Vec<String>,
-    base_url: &str,
-    endpoint: PaperlessDefaultFieldType,
-    mode: Mode,
-) -> Option<Box<dyn std::error::Error>> {
-    let mut default_field_ids = Vec::new();
-
-    for value in data {
-
-        if let Some(field) = fields.iter().find(|&f| normalize_string(&*f.name) == normalize_string(&*value)) {
-            default_field_ids.extend(field.id);
-        } else {
-            if matches!(mode, Mode::Create) {
-                slog_scope::info!("Creating {}: {}", endpoint.to_string(), value);
-                let create_field = DefaultField {
-                    id: None,
-                    name: value.clone(),
-                    slug: value.clone(),
-                    matching_algorithm: 6,
-                };
-                match create_default_field(client, &create_field, base_url, endpoint).await
-                {
-                    Ok(new_field) => {
-                        default_field_ids.extend(new_field.id)
-                    }
-                    Err(e) => {
-                        slog_scope::error!("Error: {} creating custom field: {}, skipping...",e, value)
-                    }
-                }
-            }
-        }
+/// The id for a name; a name paperless does not have yet is created and added to the list.
+async fn id_for(client: &Client, base_url: &str, endpoint: &str, names: &mut Vec<Named>, name: &str) -> Option<u32> {
+    if let Some(known) = find(names, name) {
+        return Some(known.id);
     }
-
-    let Some(payload) = default_field_payload(endpoint, document, default_field_ids) else {
-        slog_scope::warn!("No {} matched, not updating document {}", endpoint.to_string(), document.id);
-        return None;
-    };
-    let url = format!("{}/api/documents/{}/", base_url, document.id);
-    slog_scope::info!("Updating document with ID: {}", document.id);
-    slog_scope::debug!("Request Payload: {}", map_to_string(&payload));
-
-    match client.patch(&url).json(&payload).send().await.and_then(|r| r.error_for_status()) {
-        Ok(_) => {
-            slog_scope::info!("Document with ID: {} successfully updated", document.id);
+    slog_scope::info!("Creating {}: {}", endpoint, name);
+    // 6: paperless learns from its own documents when to assign it.
+    match create::<Named>(client, base_url, endpoint, &json!({"name": name, "matching_algorithm": 6})).await {
+        Ok(created) => {
+            let id = created.id;
+            names.push(created);
+            Some(id)
+        }
+        Err(e) => {
+            slog_scope::error!("Creating {} {:?} failed, left out: {}", endpoint, name, e);
             None
         }
-        Err(e) => {
-            slog_scope::error!("Error while updating document fields: {}", e);
-            Some(Box::new(e))
-        }
     }
 }
 
-/// Tags are merged into the document's tags; document type and correspondent take the first id.
-fn default_field_payload(endpoint: PaperlessDefaultFieldType, document: &Document, ids: Vec<u32>) -> Option<Map<String, Value>> {
-    let first = *ids.first()?;
-    let (key, value) = match endpoint {
-        PaperlessDefaultFieldType::Tag => {
-            let mut tags = document.tags.clone();
-            for id in ids {
-                if !tags.contains(&id) {
-                    tags.push(id);
-                }
-            }
-            ("tags", serde_json::json!(tags))
-        }
-        PaperlessDefaultFieldType::DocumentType => ("document_type", serde_json::json!(first)),
-        PaperlessDefaultFieldType::Correspondent => ("correspondent", serde_json::json!(first)),
+/// Writes the answer and the `tagged` mark in one update, creating what paperless does not have yet (`parse_answer` lets new names through only in `create` mode).
+pub async fn write_answer(client: &Client, base_url: &str, library: &mut Library, tagged: u32, document: &Document, answer: Answer) -> Result<(), Box<dyn std::error::Error>> {
+    let mut tags = Vec::new();
+    for tag in &answer.tags {
+        tags.extend(id_for(client, base_url, "tags", &mut library.tags, tag).await);
+    }
+    let document_type = match &answer.document_type {
+        Some(name) => id_for(client, base_url, "document_types", &mut library.document_types, name).await,
+        None => None,
     };
-    Some(Map::from_iter([(key.to_string(), value)]))
+    let correspondent = match &answer.correspondent {
+        Some(name) => id_for(client, base_url, "correspondents", &mut library.correspondents, name).await,
+        None => None,
+    };
+    update_document(client, base_url, document.id, &payload(document, tagged, &answer, &tags, document_type, correspondent)).await
+}
+
+/// Only marks the document as processed.
+pub async fn mark_tagged(client: &Client, base_url: &str, tagged: u32, document: &Document) -> Result<(), Box<dyn std::error::Error>> {
+    update_document(client, base_url, document.id, &payload(document, tagged, &Answer::default(), &[], None, None)).await
+}
+
+/// Tags and custom fields are merged into the document's own; what the answer does not give is left out and stays as it is.
+fn payload(document: &Document, tagged: u32, answer: &Answer, tags: &[u32], document_type: Option<u32>, correspondent: Option<u32>) -> Value {
+    let mut fields = vec![CustomField { field: tagged, value: Some(json!(true)) }];
+    fields.extend(answer.custom_fields.iter().map(|(field, value)| CustomField { field: *field, value: Some(value.clone()) }));
+    let mut payload = json!({"custom_fields": merge_custom_fields(&document.custom_fields, fields)});
+    if let Some(title) = &answer.title {
+        payload["title"] = json!(title);
+    }
+    let added: Vec<u32> = tags.iter().copied().filter(|t| !document.tags.contains(t)).collect();
+    if !added.is_empty() {
+        payload["tags"] = json!([document.tags.clone(), added].concat());
+    }
+    if let Some(id) = document_type {
+        payload["document_type"] = json!(id);
+    }
+    if let Some(id) = correspondent {
+        payload["correspondent"] = json!(id);
+    }
+    payload
+}
+
+async fn update_document(client: &Client, base_url: &str, id: u32, payload: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    slog_scope::debug!("Document {}: update {}", id, payload);
+    let response = client.patch(format!("{}/api/documents/{}/", base_url, id)).json(payload).send().await?;
+    if let Err(e) = response.error_for_status_ref() {
+        let reason = response.text().await.unwrap_or_default();
+        slog_scope::warn!("Document {}: paperless refused the update: {}", id, reason);
+        return Err(e.into());
+    }
+    slog_scope::info!("Document {} successfully updated", id);
+    Ok(())
 }
 
 /// Keeps the document's existing custom fields; a field in `new` replaces the existing one with the same id.
@@ -465,117 +313,6 @@ fn merge_custom_fields(existing: &[CustomField], new: Vec<CustomField>) -> Vec<C
     merged.extend(new);
     merged
 }
-
-/// A value for a text field doclytics created: the LLM may answer with a number or a list.
-fn text_value(value: &Option<Value>) -> Option<Value> {
-    value.as_ref().filter(|v| !v.is_null()).map(|v| match v {
-        Value::String(_) => v.clone(),
-        other => Value::String(other.to_string()),
-    })
-}
-
-fn convert_field_to_custom_field(value: &Option<Value>, field: &Field) -> CustomField {
-    let value = match field.data_type.as_str() {
-        "longtext" => text_value(value),
-        // paperless rejects a string field value over 128 characters, and with it the whole update.
-        "string" => text_value(value).map(|v| Value::String(v.as_str().unwrap_or_default().chars().take(128).collect())),
-        _ => value.as_ref().cloned(),
-    };
-    CustomField { field: field.id, value }
-}
-
-async fn find_custom_field(client: &Client, base_url: &str, name: &str) -> Result<Option<Field>, Box<dyn std::error::Error>> {
-    let body = client
-        .get(reqwest::Url::parse_with_params(&format!("{}/api/custom_fields/", base_url), &[("name__iexact", name), ("page_size", "100000")])?)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let data: Response<Field> = serde_json::from_str(&body)?;
-    Ok(data.results.into_iter().find(|f| f.name == name))
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CreateField {
-    name: String,
-    default_value: Option<String>,
-    data_type: String,
-}
-
-pub async fn create_custom_field(
-    client: &Client,
-    field: &CreateField,
-    base_url: &str,
-) -> Result<Field, Box<dyn std::error::Error>> {
-    // Define the URL for creating a custom field
-    let url = format!("{}/api/custom_fields/", base_url);
-
-
-    // Send the request to create the custom field
-    let res = client.post(&url).json(&field).send().await?;
-    let response_result = res.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("{}", body);
-            match serde_json::from_str::<Field>(&body) {
-                Ok(field) => Ok(field),
-                Err(e) => {
-                    slog_scope::debug!("Creating field response: {}", body);
-                    slog_scope::error!("Error parsing response from new field: {}", e);
-                    Err(e.into())
-                }
-            }
-        }
-        Err(e) => {
-            slog_scope::error!("Error creating custom field: {}", e);
-            Err(e.into())
-        }
-    }
-}
-pub async fn create_default_field(
-    client: &Client,
-    field: &DefaultField,
-    base_url: &str,
-    endpoint: PaperlessDefaultFieldType,
-) -> Result<DefaultField, Box<dyn std::error::Error>> {
-    // Define the URL for creating a custom field
-    let url = format!("{}/api/{}/", base_url, endpoint.to_string());
-
-
-    // Send the request to create the custom field
-    let res = client.post(&url).json(&field).send().await?;
-    let response_result = res.error_for_status();
-    match response_result {
-        Ok(data) => {
-            let body = data.text().await?;
-            slog_scope::trace!("{}", body);
-            let field: Result<DefaultField, _> = serde_json::from_str(&body);
-            match field {
-                Ok(field) => {
-                    Ok(field) // TODO: improve
-                }
-                Err(e) => {
-                    slog_scope::debug!("Creating field response: {}", body);
-                    slog_scope::error!("Error parsing response from new field: {}", e);
-                    Err(e.into())
-                }
-            }
-        }
-        Err(e) => {
-            slog_scope::error!("Error creating custom field: {}", e);
-            Err(e.into())
-        }
-    }
-}
-fn map_to_string(map: &Map<String, Value>) -> String {
-    map.iter()
-        .map(|(key, value)| format!("{}: {}", key, value))
-        .collect::<Vec<String>>()
-        .join(", ")
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -619,50 +356,22 @@ mod tests {
     }
 
     #[test]
-    fn values_for_created_text_fields_are_strings() {
-        assert_eq!(text_value(&Some(serde_json::json!(2))), Some(serde_json::json!("2")));
-        assert_eq!(text_value(&Some(serde_json::json!("a"))), Some(serde_json::json!("a")));
-        assert_eq!(text_value(&Some(Value::Null)), None);
-        assert_eq!(text_value(&None), None);
+    fn one_payload_merges_tags_and_fields() {
+        let d = doc(vec![1, 2], serde_json::json!([{"field": 5, "value": "keep"}, {"field": 6, "value": "old"}]));
+        let answer = Answer { title: Some("new".into()), custom_fields: vec![(6, json!("2026-01-02"))], ..Default::default() };
+        assert_eq!(payload(&d, 9, &answer, &[2, 3], Some(4), None), json!({
+            "title": "new", "tags": [1, 2, 3], "document_type": 4,
+            "custom_fields": [{"field": 5, "value": "keep"}, {"field": 9, "value": true}, {"field": 6, "value": "2026-01-02"}]
+        }));
+        assert_eq!(payload(&d, 9, &Answer::default(), &[], None, None).as_object().unwrap().keys().collect::<Vec<_>>(), vec!["custom_fields"]);
     }
 
     #[test]
-    fn values_follow_the_field_type() {
-        let field = |t: &str| Field { id: 1, name: "x".into(), data_type: t.into() };
-        let list = Some(serde_json::json!([12]));
-        assert_eq!(convert_field_to_custom_field(&list, &field("longtext")).value, Some(serde_json::json!("[12]")));
-        assert_eq!(convert_field_to_custom_field(&list, &field("documentlink")).value, list);
-        let long = Some(serde_json::json!("x".repeat(200)));
-        assert_eq!(convert_field_to_custom_field(&long, &field("string")).value.unwrap().as_str().unwrap().len(), 128);
-    }
-
-    #[test]
-    fn created_custom_field_is_a_single_object() {
-        let json = r#"{"id":7,"name":"topic","data_type":"string","extra_data":{},"document_count":0}"#;
-        assert_eq!(serde_json::from_str::<Field>(json).unwrap().id, 7);
-    }
-
-    #[test]
-    fn tags_are_merged_into_existing_tags() {
-        let d = doc(vec![1, 2], serde_json::json!([]));
-        let p = default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![2, 3, 3]).unwrap();
-        assert_eq!(Value::Object(p), serde_json::json!({"tags": [1, 2, 3]}));
-    }
-
-    #[test]
-    fn document_type_and_correspondent_use_singular_fields_with_one_id() {
-        let d = doc(vec![], serde_json::json!([]));
-        let p = default_field_payload(PaperlessDefaultFieldType::DocumentType, &d, vec![5, 6]).unwrap();
-        assert_eq!(Value::Object(p), serde_json::json!({"document_type": 5}));
-        let p = default_field_payload(PaperlessDefaultFieldType::Correspondent, &d, vec![7]).unwrap();
-        assert_eq!(Value::Object(p), serde_json::json!({"correspondent": 7}));
-    }
-
-    #[test]
-    fn no_match_sends_no_update() {
-        let d = doc(vec![1], serde_json::json!([]));
-        assert!(default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![]).is_none());
-        assert!(default_field_payload(PaperlessDefaultFieldType::Correspondent, &d, vec![]).is_none());
+    fn names_match_without_case_and_punctuation() {
+        let names: Vec<Named> = ["Statement of account", "C", "C++"].iter().enumerate().map(|(i, n)| Named { id: i as u32, name: n.to_string(), is_inbox_tag: false }).collect();
+        assert_eq!(find(&names, "StatementOfAccount").unwrap().id, 0);
+        assert_eq!(find(&names, "C++").unwrap().id, 2);
+        assert!(find(&names, "--").is_none());
     }
 
     #[test]

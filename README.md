@@ -19,15 +19,14 @@ Before setting up and running Doclytics, ensure you have the following prerequis
 1. **Rust Environment:** Doclyics is built with Rust, so you need to have Rust installed on your machine. If you haven't already installed Rust, follow the instructions on the [official Rust website](https://www.rust-lang.org/tools/install).
 
 2. **Paperless-ngx Instance:** You should have a running instance of Paperless-ngx, as Doclytics interacts with its API. Ensure that your Paperless-ngx instance is accessible and that you have the necessary permissions to interact with it.
-   1. Create a custom field called `tagged` of type `Boolean` in custom fields. Furthermore, create an arbitrary number of fields, you want Doclytics to extract metadata for.
+   1. Create a custom field called `tagged` of type `Boolean` in custom fields. Then create the fields you want filled, with the type you want, or let doclytics create its built-in ones, see [What doclytics fills in](#what-doclytics-fills-in).
    2. Get Your API-Token from clicking on "Your Username" -> My Profile -> API Auth Token
 
 3. **Ollama Setup:**
    - **Ollama Installation:** Ensure that you have ollama installed and properly configured in your environment. Follow the installation instructions provided in the [ollama repository](https://github.com/ollama/ollama) to set up ollama on your system.
    - **Starting Ollama:** Once installed, you need to start the ollama service using the command `ollama serve`. This command initializes the ollama server, allowing Doclytics to communicate with it for processing documents.
    - **Model Selection:**
-     - For processing documents with ollama, the `llama2-7b` model can be used, but it may have difficulties returning outputs as plain JSON. 
-     - Alternatively, the `llama2-13b` parameter model is known to work reasonably well with Doclytics, offering a good balance between performance and output quality. It's essential to choose a model that aligns with your requirements for metadata extraction accuracy and format.
+     - Pick a model that supports structured output and the language of your documents. `gemma4:12b-it-qat` (7 GB) fits a 10 GB GPU.
 
 4. **Docker (Optional):** If you prefer to run Doclytics within a Docker container, ensure Docker is installed and running on your machine. This approach is beneficial for maintaining a consistent environment and simplifying deployment.
 
@@ -56,22 +55,25 @@ The application requires setting environment variables for its configuration. Be
 | `PAPERLESS_TOKEN`         | `paperless_token` | Yes     | None                                         | The authentication token for accessing the Paperless API.                                                                                                                                                                                                                                                                                                                                             |
 | `PAPERLESS_BASE_URL`      | `paperless_base_url` | Yes     | None                                         | The base URL for the Paperless API.                                                                                                                                                                                                                                                                                                                                                                   |
 | `PAPERLESS_FILTER`        | `paperless_filter` | NO      | None: documents not tagged yet               | Paperless full-text query that narrows the documents to fetch, for example `tag:inbox`. Give it as plain text: doclytics URL-encodes it (before 2.7.5 it went into the URL as is). Documents already marked `tagged` are skipped either way.                                                                                                                                                                                                                                                                                                                                 |
-| `LANGUAGE`                | `language` | No      | "EN"                                  | Allow to use translated base prompts (Support: EN, DE)                                                                                                                                                                                                                                                                                                                                                |
+| `LANGUAGE`                | `language` | No      | "EN"                                  | Language of the built-in prompt: EN or DE. Pick the one most of your documents are in. |
 | `LLM_BASE_URL`            | `llm_base_url` | No      | `http(s)://OLLAMA_HOST:OLLAMA_PORT/v1`       | Base URL of any OpenAI-compatible chat-completions API (Ollama, OpenRouter, vLLM, LM Studio). Doclytics calls `LLM_BASE_URL/chat/completions`. |
 | `LLM_API_KEY`             | `llm_api_key` | No      | None                                         | API key, sent as `Authorization: Bearer`. Needed for hosted providers such as OpenRouter; leave unset for a local Ollama. |
 | `LLM_MODEL`               | `llm_model` | No      | `OLLAMA_MODEL`                               | Model name as the provider spells it, e.g. `openai/gpt-4o-mini` on OpenRouter or `llama3.1:8b` on Ollama. |
 | `DOCLYTICS_ZDR`           | `doclytics_zdr` | No      | "false"                                      | `true`: only route to OpenRouter zero-data-retention endpoints. A model without one fails instead of falling back. See [LLM providers](#llm-providers). |
 | `LLM_REASONING_EFFORT`    | `llm_reasoning_effort` | No | None | Sent as `reasoning_effort` with every request. `none` stops a thinking model (gemma4, qwen3.5, ...) from reasoning first: on Ollama's default 4096-token context it otherwise often runs out of tokens before it answers. Unset: the field is not sent. |
+| `LLM_CONTEXT`             | `llm_context` | No | 4096 | Context size of the model in tokens. A document that does not fit is cut to its start and its end, and the log says so. Set it to what the server really offers: on Ollama that is `OLLAMA_CONTEXT_LENGTH`, which doclytics cannot set itself. |
+| `LLM_TEMPERATURE`         | `llm_temperature` | No | 0 | 0 gives the same answer for the same document. `none`: not sent, for models that refuse the parameter. A fixed seed is always sent. |
 | `OLLAMA_HOST`             | `ollama_host` | No      | "localhost"                                  | Hostname of the Ollama service. Only used when `LLM_BASE_URL` is unset. |
 | `OLLAMA_PORT`             | `ollama_port` | No      | "11434"                                      | Port of the Ollama service. Only used when `LLM_BASE_URL` is unset. |
 | `OLLAMA_SECURE_ENDPOINT`  | `ollama_secure_endpoint` | No      | "false"                                      | Whether to use HTTPS (`true`) or HTTP (`false`) for Ollama. Only used when `LLM_BASE_URL` is unset. |
 | `OLLAMA_MODEL`            | `ollama_model` | No      | "llama2:13b"                                 | Model to use when `LLM_MODEL` is unset. |
-| `BASE_PROMPT`             | `base_prompt` | No      | see [Example Prompt](example/example.prompt) | Prompt given to the model, for requesting metadata.<br/> Should contain the custom fields in paperless that you want doclytics.                                                                                                                                                                                                                                                                       |
+| `BASE_PROMPT`             | `base_prompt` | No      | see [Example Prompt](example/example.prompt) | Rules for the model, sent as the start of the system message. Doclytics adds the fields, the allowed names and the answer format itself. |
 | `LOG_LEVEL`               | `log_level` | No      | INFO                                         | Log level                                                                                                                                                                                                                                                                                                                                                                                             |
-| `MODE`                    | `mode` | No      | 0                                            | :warning: **Experimental**: Mode of operation. <br/>  0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred. |
-| `DOCLYTICS_TAGS`          | `doclytics_tags` | No      | 1                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
-| `DOCLYTICS_DOCTYPE`       | `doclytics_doctype` | No      | 1                                            | :warning: **Experimental**: Mode of operation. <br/>  0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred. |
-| `DOCLYTICS_CORRESPONDENT` | `doclytics_correspondent` | No      | 1                                            | :warning: **Experimental**: Mode of operation. <br/> 0 = NoAnalyze(Doclytics does nothing for this field type), 1 = NoCreate (Doclytics does not create custom fields automatically in Paperless), 2 = Create (Doclytics automatically creates custom fields that do not exist in Paperless). All fields will be created as type "Text" at the moment. In stable support, the type will be inferred.  |
+| `DOCLYTICS_EXTRACT_CUSTOM_FIELDS` | `custom_fields` in `[extract]` | No | "existing" | `off`, `existing` or `create`. See [What doclytics fills in](#what-doclytics-fills-in). |
+| `DOCLYTICS_EXTRACT_FIELDS` | `fields` in `[extract]` | No | all | Comma-separated names of the custom fields to fill, for example `topic, sender`. |
+| `DOCLYTICS_EXTRACT_TAGS` | `tags` in `[extract]` | No | "existing" | `off`, `existing` or `create`. See [What doclytics fills in](#what-doclytics-fills-in). |
+| `DOCLYTICS_EXTRACT_DOCUMENT_TYPE` | `document_type` in `[extract]` | No | "existing" | `off`, `existing` or `create`. See [What doclytics fills in](#what-doclytics-fills-in). |
+| `DOCLYTICS_EXTRACT_CORRESPONDENT` | `correspondent` in `[extract]` | No | "existing" | `off`, `existing` or `create`. See [What doclytics fills in](#what-doclytics-fills-in). |
 | `DOCLYTICS_WEBHOOK_TOKEN` | `doclytics_webhook_token` | No      | None                                         | Shared secret for the webhook server. Set it to run doclytics as a server, see [Webhook mode](#webhook-mode). Unset: doclytics processes pending documents once and exits. |
 | `DOCLYTICS_PORT`          | `doclytics_port` | No      | 3000                                         | Port of the webhook server.                                                                                                                                                                                                                                                                                                                                                                           |
 | `DOCLYTICS_UI_AUTH`       | `doclytics_ui_auth` | No   | "basic"                                      | How the [web UI](#web-ui) is protected: `basic` (password = `DOCLYTICS_WEBHOOK_TOKEN`), `forward` (an `X-authentik-username` header from forward auth) or `none`. |
@@ -89,13 +91,14 @@ For Development these should be defined in a `.env` file located at the root of 
 ### Config file
 
 Every variable can also be set in an optional TOML file, under its name in lower case (the "File key" column), as a
-flat list of keys: see [example/doclytics.toml](example/doclytics.toml).
+list of keys, with the `DOCLYTICS_EXTRACT_*` ones in a table `[extract]`: see [example/doclytics.toml](example/doclytics.toml).
 
 * Doclytics reads the file named by `DOCLYTICS_CONFIG`, else `./doclytics.toml` in the working directory if it exists
   (`/usr/doclytics/doclytics.toml` in the Docker image). No file: environment variables only, as before.
 * An environment variable that is set (even to an empty value) overrides the file's key.
-* An unknown key, a nested table, or a `DOCLYTICS_CONFIG` file that cannot be read stops doclytics at startup with exit code 1.
-* Keys must be lower case. Values may be strings, integers or booleans (`ollama_port = 11434`, `doclytics_zdr = true`).
+* What to fill sits in one table, `[extract]`; every other key is at the top level.
+* An unknown key or table, a setting removed in version 3, or a `DOCLYTICS_CONFIG` file that cannot be read stops doclytics at startup with exit code 1.
+* Keys must be lower case. Values may be strings, numbers or booleans (`ollama_port = 11434`, `doclytics_zdr = true`).
 * The file can hold `paperless_token` and `llm_api_key`: keep it out of git and readable only by doclytics.
 * The [web UI](#web-ui) can edit some keys; mount the file writable (no `:ro`) if you use it.
 
@@ -108,6 +111,60 @@ services:
     volumes:
       - ./doclytics.toml:/config/doclytics.toml:ro
 ```
+
+## What doclytics fills in
+
+One LLM call per document returns its title, custom fields, tags, document type and correspondent together. Each kind has one setting:
+
+| Value | Meaning |
+|---|---|
+| `off` | Not asked and not changed. |
+| `existing` (default) | Only what paperless already has: the model picks from the existing names, anything else is dropped. |
+| `create` | Existing names come first; what is missing is created in paperless. |
+
+```toml
+[extract]
+custom_fields = "create"
+tags = "existing"
+document_type = "existing"
+correspondent = "create"
+```
+
+* **Title:** always set.
+* **Custom fields:** `existing` fills every custom field in paperless, or only those named in `fields`, by its type: text, URL, date, number, amount (`EUR12.50`), yes/no or select. Document links are left out. `create` first adds the built-in fields that are missing: `topic`, `sender`, `recipient`, `category` (text), `date_received` (date) and `urgency` (select: low, medium, high). For any other field, create it in paperless with the type you want.
+* **Tags** are added to the document's own tags, at most five. Inbox tags are never offered to the model.
+* A value the document does not give is left as it is in paperless. A value that does not fit the field's type is skipped and logged. A value the model finds replaces the one on the document, so name your `fields` if you keep others by hand.
+* Doclytics asks for structured output (`response_format: json_schema`), which Ollama, vLLM, LM Studio and most OpenRouter models support. It checks every answer itself too, so a model that ignores the schema cannot write a wrong name or type.
+
+The optional [split check](#splitting-multi-document-scans) is a separate call before this one, since the parts get their own metadata later.
+
+### Upgrading from version 2
+
+`MODE`, `DOCLYTICS_TAGS`, `DOCLYTICS_DOCTYPE` and `DOCLYTICS_CORRESPONDENT` are gone. Doclytics stops at startup while one is still set and names its successor.
+
+| Version 2 | Version 3 |
+|---|---|
+| `MODE` | `DOCLYTICS_EXTRACT_CUSTOM_FIELDS`, or `custom_fields` under `[extract]` |
+| `DOCLYTICS_TAGS` | `DOCLYTICS_EXTRACT_TAGS`, or `tags` |
+| `DOCLYTICS_DOCTYPE` | `DOCLYTICS_EXTRACT_DOCUMENT_TYPE`, or `document_type` |
+| `DOCLYTICS_CORRESPONDENT` | `DOCLYTICS_EXTRACT_CORRESPONDENT`, or `correspondent` |
+| `0` / `1` / `2` | `off` / `existing` / `create` |
+
+* `MODE=0`, the old default, still filled existing custom fields. That is `existing` now; `off` really leaves them alone.
+* Version 2 filled the fields your prompt named. Version 3 fills every custom field paperless has: limit it with `fields`.
+* `BASE_PROMPT` no longer needs the list of fields or the JSON instructions. An old prompt still works, but remove those parts. A field only your prompt named is no longer created: create it in paperless.
+* Fields version 2 created are text fields and stay so. To get a real date or select field, delete or rename the old `date_received` or `urgency` in paperless and use `create`.
+* Documents longer than `LLM_CONTEXT` are cut. Set it if your model has more than 4096 tokens.
+
+### Checking the quality
+
+`doclytics eval` runs the extraction with your settings several times per document and changes nothing in paperless:
+
+```bash
+doclytics eval --runs 3 --limit 10 --out report.json
+```
+
+It prints, per field, how often the runs agree and how often there was an answer. `--query` takes a paperless full-text query; without it the documents are spread over the whole library. The report holds the text and the answers of each document, so that a person or a strong model can judge them against the text: keep it private. Names that `create` would add are not added during an eval, so each document is judged against the library as it is.
 
 ## Blank page removal
 
@@ -211,9 +268,8 @@ Ensure to replace `http://your-paperless-instance` and `yourapitoken` with your 
 ## Usage
 
 Doclytics uses the custom field `tagged` to query documents not yet analyzed from your paperless instance. 
-You can pass a prompt like this [Example Prompt](example/example.prompt) to generate metadata. Json is automatically extracted
-from the LLM's answer, however it is recommended to explicitly specify that you want json returned, especially for smaller
-models or else you might not get any parseable json back at all. 
+You can replace the rules the model gets with your own, see the [Example Prompt](example/example.prompt); the fields, the allowed
+names and the answer format are added by doclytics.
 
 If you want to explicitly reanalyze a specific document, the easiest way would be to set the `tagged` custom field to 
 false in the UI.
@@ -248,10 +304,10 @@ In webhook mode the same port serves a small web UI. `/` shows the last run, how
 failed, and the 20 most recent errors. A document counts as failed when an error was logged while it was processed.
 The counts live in memory and reset on restart.
 
-`/config` edits the model (`llm_model`), the prompt (`base_prompt`) and the four field modes (`mode`,
-`doclytics_tags`, `doclytics_doctype`, `doclytics_correspondent`) in the [config file](#config-file):
+`/config` edits the model (`llm_model`), the prompt (`base_prompt`) and what to fill (`custom_fields`,
+`tags`, `document_type`, `correspondent` under `[extract]`) in the [config file](#config-file):
 
-* Saving checks the modes are 0, 1 or 2 and that the provider lists the model, then rewrites only those keys in the
+* Saving checks the values and that the provider lists the model, then rewrites only those keys in the
   file. Other keys and comments stay. A value left empty removes the key, so its default applies.
 * Changes apply from the next document, no restart needed.
 * A key set by an environment variable is shown read-only, since the variable overrides the file.
