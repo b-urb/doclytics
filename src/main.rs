@@ -100,24 +100,24 @@ fn tagged_field(fields: &[Field]) -> Result<u32, String> {
 }
 
 /// Reads paperless's lists and creates the built-in custom fields if asked to.
-async fn prepare_library(client: &Client, base_url: &str, fields: Vec<Field>) -> Result<Library, Box<dyn std::error::Error>> {
-    let mut library = Library::load(client, base_url, fields).await?;
-    let modes = Modes::from_vars(config::var)?;
+async fn prepare_library(client: &Client, base_url: &str, fields: Vec<Field>, modes: &Modes) -> Result<Library, Box<dyn std::error::Error>> {
+    let mut library = Library::load(client, base_url, fields, modes).await?;
     let missing = modes.missing_fields(&library);
     library.create_fields(client, base_url, missing).await;
     Ok(library)
 }
 
 async fn process_document_by_id(client: &Client, llm: &LlmClient, model: &str, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error>> {
-    let mut library = prepare_library(client, base_url, get_all(client, base_url, "custom_fields").await?).await?;
-    let _ = process_document(client, llm, model, base_url, &mut library, id).await;
+    let modes = Modes::from_vars(config::var)?;
+    let mut library = prepare_library(client, base_url, get_all(client, base_url, "custom_fields").await?, &modes).await?;
+    let _ = process_document(client, llm, model, base_url, &modes, &mut library, id).await;
     Ok(())
 }
 
 /// Processes one document and logs and counts the outcome; the error is only for the caller to spot an outage.
-async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, library: &mut Library, id: u32) -> Result<(), Box<dyn std::error::Error>> {
+async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, modes: &Modes, library: &mut Library, id: u32) -> Result<(), Box<dyn std::error::Error>> {
     let errors_before = status::errors_total();
-    match try_document(client, llm, model, base_url, library, id).await {
+    match try_document(client, llm, model, base_url, modes, library, id).await {
         Ok(false) => Ok(()),
         Ok(true) => {
             status::document_done(errors_before);
@@ -132,9 +132,8 @@ async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_ur
 }
 
 /// Whether there was something to do. Reads the document fresh, so changes made since the run listed it are kept.
-async fn try_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, library: &mut Library, id: u32) -> Result<bool, Box<dyn std::error::Error>> {
+async fn try_document(client: &Client, llm: &LlmClient, model: &str, base_url: &str, modes: &Modes, library: &mut Library, id: u32) -> Result<bool, Box<dyn std::error::Error>> {
     let model = &LlmConfig::from_vars(config::var).map(|c| c.model).unwrap_or_else(|_| model.to_string());
-    let modes = Modes::from_vars(config::var)?;
     let blank_config = blank_pages::Config::from_vars(config::var)?;
     let split_config = split::Config::from_vars(config::var)?;
     let tagged = tagged_field(&library.fields)?;
@@ -158,7 +157,7 @@ async fn try_document(client: &Client, llm: &LlmClient, model: &str, base_url: &
         split::Outcome::Reread(fresh) => fresh,
     };
     slog_scope::trace!("Document Content: {}", document.content);
-    let result = match extract(llm, model, &modes, library, &document).await {
+    let result = match extract(llm, model, modes, library, &document).await {
         Ok(answer) => write_answer(client, base_url, library, tagged, &document, answer).await,
         Err(e) => {
             slog_scope::error!("Document {}: no metadata, left untagged: {}", id, e);
@@ -190,10 +189,11 @@ async fn process_documents(client: &Client, llm: &LlmClient, model: &str, base_u
         status::run_finished();
         return Ok(());
     }
-    let mut library = prepare_library(client, base_url, fields).await?;
+    let modes = Modes::from_vars(config::var)?;
+    let mut library = prepare_library(client, base_url, fields, &modes).await?;
     let mut failures_in_a_row = 0;
     for id in ids {
-        match process_document(client, llm, model, base_url, &mut library, id).await {
+        match process_document(client, llm, model, base_url, &modes, &mut library, id).await {
             Ok(()) => failures_in_a_row = 0,
             Err(e) if !is_outage(e.as_ref()) => {}
             Err(_) => {
@@ -355,7 +355,7 @@ mod tests {
         let llm = LlmClient::new(&LlmConfig::from_vars(|k| (k == "LLM_BASE_URL").then(|| format!("{}/v1", base_url))).unwrap());
         let client = Client::new();
         let modes = Modes::from_vars(|k| (k == "DOCLYTICS_EXTRACT_TAGS").then(|| "create".to_string())).unwrap();
-        let mut library = prepare_library(&client, &base_url, get_all(&client, &base_url, "custom_fields").await.unwrap()).await.unwrap();
+        let mut library = prepare_library(&client, &base_url, get_all(&client, &base_url, "custom_fields").await.unwrap(), &modes).await.unwrap();
 
         for id in [7, 8] {
             let document = get_document(&client, &base_url, id).await.unwrap();

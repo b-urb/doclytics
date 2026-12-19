@@ -5,7 +5,7 @@ use crate::paperless::{find, Library, Named};
 use crate::{config, Document, Field};
 
 const MAX_TAGS: usize = 5;
-/// Hosted providers cap the enum values of a strict schema; past this the names stay in the prompt and unknown answers are dropped.
+/// Hosted providers cap the enum values of a strict schema; with more names in total they stay in the prompt only, and unknown answers are dropped.
 const MAX_ENUM: usize = 500;
 const ANSWER_TOKENS: usize = 1024;
 /// Low on purpose: German and OCR noise need more tokens per character than English prose.
@@ -132,8 +132,8 @@ fn asked(mode: Mode, names: &[Named]) -> bool {
     mode == Mode::Create || mode == Mode::Existing && !names.is_empty()
 }
 
-fn name_schema(mode: Mode, names: &[Named]) -> Value {
-    if mode == Mode::Create || names.len() > MAX_ENUM {
+fn name_schema(mode: Mode, names: &[Named], enums: bool) -> Value {
+    if mode == Mode::Create || !enums {
         return nullable("string");
     }
     choice(names.iter().map(|n| n.name.as_str()).collect())
@@ -145,27 +145,24 @@ fn object(properties: Map<String, Value>) -> Value {
 }
 
 pub fn schema(modes: &Modes, library: &Library) -> Value {
-    let mut properties = Map::from_iter([("title".to_string(), json!({"type": "string"}))]);
+    let mut properties = Map::from_iter([("title".to_string(), nullable("string"))]);
+    let enums = library.tags.len() + library.document_types.len() + library.correspondents.len() <= MAX_ENUM;
     let fields: Map<String, Value> = modes.custom_fields(library).filter_map(|f| Some((f.name.clone(), value_schema(f)?))).collect();
     if !fields.is_empty() {
         properties.insert("custom_fields".into(), object(fields));
     }
     if asked(modes.tags, &library.tags) {
-        let mut items = name_schema(modes.tags, &library.tags);
-        items["type"] = json!("string");
-        if let Some(values) = items["enum"].as_array_mut() {
-            values.pop();
-        }
-        if items["enum"].is_null() {
-            items = json!({"type": "string"});
+        let mut items = json!({"type": "string"});
+        if modes.tags == Mode::Existing && enums {
+            items["enum"] = json!(library.tags.iter().map(|t| &t.name).collect::<Vec<_>>());
         }
         properties.insert("tags".into(), json!({"type": "array", "items": items, "maxItems": MAX_TAGS}));
     }
     if asked(modes.document_type, &library.document_types) {
-        properties.insert("document_type".into(), name_schema(modes.document_type, &library.document_types));
+        properties.insert("document_type".into(), name_schema(modes.document_type, &library.document_types, enums));
     }
     if asked(modes.correspondent, &library.correspondents) {
-        properties.insert("correspondent".into(), name_schema(modes.correspondent, &library.correspondents));
+        properties.insert("correspondent".into(), name_schema(modes.correspondent, &library.correspondents, enums));
     }
     object(properties)
 }
@@ -238,16 +235,19 @@ pub fn system_prompt(base_prompt: Option<&str>, german: bool, modes: &Modes, lib
 }
 
 /// The document text cut to what the context leaves beside the system message and the answer: its start and its end.
-pub fn fit(content: &str, system_chars: usize, context_tokens: usize) -> (String, bool) {
-    let budget = (context_tokens.saturating_sub(ANSWER_TOKENS) * CHARS_PER_TOKEN).saturating_sub(system_chars).max(MIN_DOCUMENT_CHARS);
+pub fn fit(content: &str, system_chars: usize, context_tokens: usize) -> Result<(String, bool), String> {
+    let budget = (context_tokens.saturating_sub(ANSWER_TOKENS) * CHARS_PER_TOKEN).saturating_sub(system_chars);
+    if budget < MIN_DOCUMENT_CHARS {
+        return Err(format!("the rules and names alone are {} characters, too many for LLM_CONTEXT={}: raise it (and the model's context), or set a kind with many names to off", system_chars, context_tokens));
+    }
     let total = content.chars().count();
     if total <= budget {
-        return (content.to_string(), false);
+        return Ok((content.to_string(), false));
     }
     let tail = budget / 4;
     let head: String = content.chars().take(budget - tail).collect();
     let end: String = content.chars().skip(total - tail).collect();
-    (format!("{}\n[...]\n{}", head, end), true)
+    Ok((format!("{}\n[...]\n{}", head, end), true))
 }
 
 /// The first JSON value in the answer; models without structured output wrap it in prose or a code fence.
@@ -284,7 +284,7 @@ fn field_value(field: &Field, value: &Value) -> Option<Value> {
     match field.data_type.as_str() {
         "string" => text(value).map(|t| json!(short(t))),
         "longtext" => text(value).map(Value::from),
-        "url" => text(value).filter(|t| reqwest::Url::parse(t).is_ok()).map(Value::from),
+        "url" => text(value).filter(|t| t.len() <= 200 && reqwest::Url::parse(t).is_ok()).map(Value::from),
         "date" => NaiveDate::parse_from_str(&text(value)?, "%Y-%m-%d").ok().map(|d| json!(d.format("%Y-%m-%d").to_string())),
         "monetary" => text(value).filter(|t| is_amount(t)).map(Value::from),
         "boolean" => value.is_boolean().then(|| value.clone()),
@@ -314,8 +314,10 @@ pub fn parse_answer(answer: &str, modes: &Modes, library: &Library, id: u32) -> 
     let json = first_json(answer)?;
     let Some(title) = json.get("title") else { return Err("the LLM's answer has no title".into()) };
     let mut parsed = Answer { title: text(title).map(short), ..Default::default() };
+    // Models that ignore the schema may put the fields beside the title.
+    let values = json.get("custom_fields").unwrap_or(&json);
     for field in modes.custom_fields(library) {
-        let value = &json["custom_fields"][&field.name];
+        let value = &values[&field.name];
         if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
             continue;
         }
@@ -326,6 +328,9 @@ pub fn parse_answer(answer: &str, modes: &Modes, library: &Library, id: u32) -> 
     }
     if asked(modes.tags, &library.tags) {
         for tag in json["tags"].as_array().into_iter().flatten().take(MAX_TAGS) {
+            if text(tag).is_some_and(|t| find(&library.inbox, &t).is_some()) {
+                continue;
+            }
             if let Some(tag) = pick(tag, modes.tags, &library.tags, "tag", id).filter(|t| !parsed.tags.contains(t)) {
                 parsed.tags.push(tag);
             }
@@ -342,10 +347,14 @@ pub fn parse_answer(answer: &str, modes: &Modes, library: &Library, id: u32) -> 
 
 /// One LLM call: title, custom fields, tags, document type and correspondent of the document.
 pub async fn extract(llm: &LlmClient, model: &str, modes: &Modes, library: &Library, document: &Document) -> Result<Answer, Box<dyn std::error::Error>> {
+    if document.content.trim().is_empty() {
+        slog_scope::warn!("Document {}: paperless holds no text for it, nothing to extract", document.id);
+        return Ok(Answer::default());
+    }
     let german = config::var("LANGUAGE").is_some_and(|l| l.trim().eq_ignore_ascii_case("DE"));
     let base_prompt = config::var("BASE_PROMPT").filter(|p| !p.trim().is_empty());
     let system = system_prompt(base_prompt.as_deref(), german, modes, library);
-    let (content, cut) = fit(&document.content, system.chars().count(), llm.context_tokens);
+    let (content, cut) = fit(&document.content, system.chars().count(), llm.context_tokens)?;
     if cut {
         slog_scope::info!("Document {}: {} characters do not fit LLM_CONTEXT={}, sending the start and the end ({} characters)", document.id, document.content.chars().count(), llm.context_tokens, content.chars().count());
     }
@@ -379,6 +388,7 @@ mod tests {
             tags: vec![named(10, "Versicherung"), named(11, "Steuern")],
             document_types: vec![named(20, "Invoice")],
             correspondents: vec![],
+            inbox: vec![named(12, "Neu")],
         }
     }
 
@@ -416,7 +426,7 @@ mod tests {
     #[test]
     fn invalid_and_unknown_values_are_dropped() {
         let answer = json!({
-            "title": " Rechnung } Strom ", "tags": ["steuern", "Erfunden", "Steuern"], "document_type": "in-voice", "correspondent": "ACME",
+            "title": " Rechnung } Strom ", "tags": ["steuern", "Erfunden", "Steuern", "neu"], "document_type": "in-voice", "correspondent": "ACME",
             "custom_fields": {"Date_Received": "17.02.2026", "urgency": "HIGH", "amount": "EUR12.5", "count": 5000000000i64, "note": "x".repeat(200), "tagged": false}
         });
         let a = parse_answer(&format!("```json\n{}\n```", answer), &modes(&[]).unwrap(), &library(), 1).unwrap();
@@ -427,8 +437,10 @@ mod tests {
         assert_eq!(a.custom_fields, vec![(3, json!("b2")), (4, json!("EUR12.5")), (7, json!("x".repeat(128)))]);
         assert!(parse_answer("{}", &modes(&[]).unwrap(), &library(), 1).is_err());
         assert!(parse_answer("no idea", &modes(&[]).unwrap(), &library(), 1).is_err());
-        let a = parse_answer(r#"{"title": "t", "tags": ["Neu"], "correspondent": "ACME"}"#, &modes(&[("TAGS", "create"), ("CORRESPONDENT", "create")]).unwrap(), &library(), 1).unwrap();
-        assert_eq!((a.tags, a.correspondent.as_deref()), (vec!["Neu".to_string()], Some("ACME")));
+        let a = parse_answer(r#"{"title": "t", "tags": ["Neu", "Strom"], "correspondent": "ACME"}"#, &modes(&[("TAGS", "create"), ("CORRESPONDENT", "create")]).unwrap(), &library(), 1).unwrap();
+        assert_eq!((a.tags, a.correspondent.as_deref()), (vec!["Strom".to_string()], Some("ACME")));
+        let a = parse_answer(r#"{"title": "t", "note": "flat"}"#, &modes(&[]).unwrap(), &library(), 1).unwrap();
+        assert_eq!(a.custom_fields, vec![(7, json!("flat"))]);
     }
 
     #[test]
@@ -457,11 +469,11 @@ mod tests {
 
     #[test]
     fn long_documents_keep_start_and_end() {
-        assert_eq!(fit("short", 100, 4096), ("short".to_string(), false));
+        assert_eq!(fit("short", 100, 4096), Ok(("short".to_string(), false)));
         let long = format!("START{}END", "ä".repeat(50_000));
-        let (text, cut) = fit(&long, 1000, 4096);
+        let (text, cut) = fit(&long, 1000, 4096).unwrap();
         assert!(cut && text.starts_with("START") && text.ends_with("END"));
         assert!(text.chars().count() <= (4096 - ANSWER_TOKENS) * CHARS_PER_TOKEN - 1000 + 7);
-        assert!(fit(&long, 100_000, 4096).0.chars().count() >= MIN_DOCUMENT_CHARS);
+        assert!(fit("short", 100_000, 4096).unwrap_err().contains("LLM_CONTEXT"));
     }
 }

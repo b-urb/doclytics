@@ -101,7 +101,7 @@ pub fn config_page(notice: &Notice) -> String {
     };
     let notice = match notice {
         Notice::None => String::new(),
-        Notice::Saved => "<p class=\"banner ok\" role=\"status\">Saved. Applies from the next document.</p>".to_string(),
+        Notice::Saved => "<p class=\"banner ok\" role=\"status\">Saved. The model and the prompt apply from the next document, what to fill from the next run or webhook.</p>".to_string(),
         Notice::Error(e) => format!("<p class=\"banner danger\" role=\"alert\">Not saved: {}</p>", escape(e)),
     };
     let path = config::path().map(|p| p.display().to_string()).unwrap_or_default();

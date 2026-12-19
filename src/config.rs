@@ -86,6 +86,7 @@ pub fn save(edits: &[(&str, String)]) -> Result<(), String> {
         Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
     };
     let (new_text, values) = edit(&text, edits)?;
+    crate::extract::Modes::from_vars(|k| values.get(k).cloned())?;
     std::fs::write(path, new_text).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
     *FILE.write().unwrap_or_else(|e| e.into_inner()) = Some(values);
     Ok(())
@@ -106,13 +107,10 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
         }
         let (section, name) = file_key(key);
         let find = |lines: &[String], commented: bool| {
-            let mut current = None;
+            let mut in_extract = false;
             lines.iter().position(|l| {
-                if let Some(table) = table_header(l) {
-                    current = Some(table.to_string());
-                    return false;
-                }
-                current.as_deref() == section && line_key(l) == Some((&name, commented))
+                in_extract |= is_extract_header(l);
+                in_extract == section.is_some() && line_key(l) == Some((&name, commented))
             })
         };
         let active = find(&lines, false);
@@ -127,7 +125,7 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
         match active.or_else(|| find(&lines, true)) {
             Some(i) => lines[i] = line,
             None => {
-                let header = lines.iter().position(|l| table_header(l) == Some("extract"));
+                let header = lines.iter().position(|l| is_extract_header(l));
                 match (section, header) {
                     (None, Some(i)) => lines.insert(i, line),
                     (None, None) => lines.push(line),
@@ -147,9 +145,10 @@ fn edit(text: &str, edits: &[(&str, String)]) -> Result<(String, HashMap<String,
     Ok((new_text, after))
 }
 
-fn table_header(line: &str) -> Option<&str> {
-    let (name, rest) = line.trim().strip_prefix('[')?.split_once(']')?;
-    (rest.trim().is_empty() || rest.trim_start().starts_with('#')).then_some(name.trim())
+/// The only table the file may have.
+fn is_extract_header(line: &str) -> bool {
+    let header = line.split('#').next().unwrap_or_default().trim();
+    header.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|name| name.trim() == "extract")
 }
 
 fn line_key(line: &str) -> Option<(&str, bool)> {
@@ -283,6 +282,8 @@ mod tests {
         assert!(edit("", &[("PAPERLESS_TOKEN", "x".to_string())]).is_err());
         let multiline = "base_prompt = \"\"\"\nold\n\"\"\"\n";
         assert!(edit(multiline, &[("BASE_PROMPT", "new".to_string())]).is_err());
+        let bracketed = "base_prompt = \"\"\"\nold\n[Rules]\n\"\"\"\nllm_model = \"a\"\n";
+        assert!(edit(bracketed, &[("LLM_MODEL", "b".to_string())]).unwrap().0.contains("llm_model = \"b\""));
         assert!(edit("extract = { tags = \"off\" }", &[("DOCLYTICS_EXTRACT_TAGS", "create".to_string())]).is_err());
     }
 

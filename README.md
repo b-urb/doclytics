@@ -132,9 +132,11 @@ correspondent = "create"
 
 * **Title:** always set.
 * **Custom fields:** `existing` fills every custom field in paperless, or only those named in `fields`, by its type: text, URL, date, number, amount (`EUR12.50`), yes/no or select. Document links are left out. `create` first adds the built-in fields that are missing: `topic`, `sender`, `recipient`, `category` (text), `date_received` (date) and `urgency` (select: low, medium, high). For any other field, create it in paperless with the type you want.
-* **Tags** are added to the document's own tags, at most five. Inbox tags are never offered to the model.
+* **Tags** are added to the document's own tags, at most five. Inbox tags are never offered or set.
 * A value the document does not give is left as it is in paperless. A value that does not fit the field's type is skipped and logged. A value the model finds replaces the one on the document, so name your `fields` if you keep others by hand.
-* Doclytics asks for structured output (`response_format: json_schema`), which Ollama, vLLM, LM Studio and most OpenRouter models support. It checks every answer itself too, so a model that ignores the schema cannot write a wrong name or type.
+* The names are part of the prompt: with several hundred of them raise `LLM_CONTEXT`, or doclytics logs that they do not fit and skips the document.
+* A document without text is marked as processed and otherwise left alone.
+* Doclytics asks for structured output (`response_format: json_schema`), which Ollama, vLLM, LM Studio and most OpenRouter models support. If the backend refuses that, doclytics asks again without it. It checks every answer itself too, so a model that ignores the schema cannot write a wrong name or type.
 
 The optional [split check](#splitting-multi-document-scans) is a separate call before this one, since the parts get their own metadata later.
 
@@ -309,7 +311,7 @@ The counts live in memory and reset on restart.
 
 * Saving checks the values and that the provider lists the model, then rewrites only those keys in the
   file. Other keys and comments stay. A value left empty removes the key, so its default applies.
-* Changes apply from the next document, no restart needed.
+* No restart needed: the model and the prompt apply from the next document, what to fill from the next webhook (or after the startup run).
 * A key set by an environment variable is shown read-only, since the variable overrides the file.
 * The file must be writable by doclytics: mount it without `:ro`. Without `DOCLYTICS_CONFIG` the UI writes
   `./doclytics.toml`.

@@ -2,7 +2,7 @@ use reqwest::Client;
 use serde::de::{DeserializeOwned, StdError};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use crate::extract::{Answer, DefaultField};
+use crate::extract::{Answer, DefaultField, Mode, Modes};
 use crate::{CustomField, Document, Field, Response};
 
 #[derive(Deserialize, Debug, Clone)]
@@ -19,25 +19,33 @@ pub struct Library {
     pub tags: Vec<Named>,
     pub document_types: Vec<Named>,
     pub correspondents: Vec<Named>,
+    /// Tags that mark unread documents: they say nothing about the content, so they are neither offered nor set.
+    pub inbox: Vec<Named>,
 }
 
 impl Library {
-    pub async fn load(client: &Client, base_url: &str, fields: Vec<Field>) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut tags: Vec<Named> = get_all(client, base_url, "tags").await?;
-        // The inbox tag marks unread documents; it says nothing about the content.
-        tags.retain(|t| !t.is_inbox_tag);
+    pub async fn load(client: &Client, base_url: &str, fields: Vec<Field>, modes: &Modes) -> Result<Self, Box<dyn std::error::Error>> {
+        let names = async |mode: Mode, endpoint: &str| if mode == Mode::Off { Ok(Vec::new()) } else { get_all::<Named>(client, base_url, endpoint).await };
+        let (inbox, tags) = names(modes.tags, "tags").await?.into_iter().partition(|t| t.is_inbox_tag);
         Ok(Library {
             fields,
             tags,
-            document_types: get_all(client, base_url, "document_types").await?,
-            correspondents: get_all(client, base_url, "correspondents").await?,
+            inbox,
+            document_types: names(modes.document_type, "document_types").await?,
+            correspondents: names(modes.correspondent, "correspondents").await?,
         })
     }
 
     pub async fn create_fields(&mut self, client: &Client, base_url: &str, missing: Vec<&DefaultField>) {
         for field in missing {
             slog_scope::info!("Creating custom field {} ({})", field.name, field.data_type);
-            match create::<Field>(client, base_url, "custom_fields", &default_field_body(field)).await {
+            let mut created = create::<Field>(client, base_url, "custom_fields", &default_field_body(field)).await;
+            if created.is_err() && !field.options.is_empty() {
+                // Before 2.15 paperless took the options as plain strings.
+                let body = json!({"name": field.name, "data_type": field.data_type, "extra_data": {"select_options": field.options}});
+                created = create(client, base_url, "custom_fields", &body).await.or(created);
+            }
+            match created {
                 Ok(created) => self.fields.push(created),
                 Err(e) => slog_scope::error!("Creating custom field {} failed, left out: {}", field.name, e),
             }
@@ -54,10 +62,10 @@ pub fn default_field_body(field: &DefaultField) -> Value {
 }
 
 fn normalize(name: &str) -> String {
-    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    name.chars().filter(|c| !c.is_whitespace() && !"-_.,".contains(*c)).flat_map(char::to_lowercase).collect()
 }
 
-/// The entry with this name, else the one that differs only in case, spaces or punctuation.
+/// The entry with this name, else the one that differs only in case, spaces or one of `-_.,`.
 pub fn find<'a>(names: &'a [Named], name: &str) -> Option<&'a Named> {
     let wanted = normalize(name);
     names.iter().find(|n| n.name == name).or_else(|| names.iter().find(|n| !wanted.is_empty() && normalize(&n.name) == wanted))
@@ -246,6 +254,11 @@ async fn id_for(client: &Client, base_url: &str, endpoint: &str, names: &mut Vec
             Some(id)
         }
         Err(e) => {
+            // Someone may have added it since the run read the list.
+            *names = get_all(client, base_url, endpoint).await.unwrap_or_else(|_| std::mem::take(names));
+            if let Some(known) = find(names, name) {
+                return Some(known.id);
+            }
             slog_scope::error!("Creating {} {:?} failed, left out: {}", endpoint, name, e);
             None
         }
@@ -371,7 +384,7 @@ mod tests {
         let names: Vec<Named> = ["Statement of account", "C", "C++"].iter().enumerate().map(|(i, n)| Named { id: i as u32, name: n.to_string(), is_inbox_tag: false }).collect();
         assert_eq!(find(&names, "StatementOfAccount").unwrap().id, 0);
         assert_eq!(find(&names, "C++").unwrap().id, 2);
-        assert!(find(&names, "--").is_none());
+        assert!(find(&names, "--").is_none() && find(&names, "C#").is_none());
     }
 
     #[test]

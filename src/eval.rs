@@ -65,7 +65,7 @@ fn stability(answers: &[&Value]) -> (f64, f64) {
 pub async fn run(args: &[String], client: &Client, llm: &LlmClient, model: &str, base_url: &str) -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args(args)?;
     let modes = Modes::from_vars(config::var)?;
-    let mut library = Library::load(client, base_url, get_all(client, base_url, "custom_fields").await?).await?;
+    let mut library = Library::load(client, base_url, get_all(client, base_url, "custom_fields").await?, &modes).await?;
     // Stand-ins for the fields a normal run would create first.
     for (i, field) in modes.missing_fields(&library).into_iter().enumerate() {
         let mut body = default_field_body(field);

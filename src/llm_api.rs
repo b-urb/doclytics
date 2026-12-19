@@ -145,9 +145,19 @@ pub async fn generate_response(
     user: &str,
     schema: Option<Value>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let res = llm.http.post(&llm.url).json(&request_body(llm, model, system, user, schema)).send().await?;
-    let status = res.status();
-    let text = res.text().await?;
+    let mut body = request_body(llm, model, system, user, schema);
+    let res = llm.http.post(&llm.url).json(&body).send().await?;
+    let mut status = res.status();
+    let mut text = res.text().await?;
+    if matches!(status.as_u16(), 400 | 422) && body.get("response_format").is_some() {
+        slog_scope::warn!("LLM backend refused the request ({}: {}), trying without structured output and seed", status, text);
+        for key in ["response_format", "seed"] {
+            body.as_object_mut().map(|b| b.remove(key));
+        }
+        let res = llm.http.post(&llm.url).json(&body).send().await?;
+        status = res.status();
+        text = res.text().await?;
+    }
     if !status.is_success() {
         return Err(format!("LLM request failed with {}: {}", status, text).into());
     }
