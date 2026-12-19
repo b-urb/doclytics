@@ -61,7 +61,8 @@ The application requires setting environment variables for its configuration. Be
 | `LLM_API_KEY`             | `llm_api_key` | No      | None                                         | API key, sent as `Authorization: Bearer`. Needed for hosted providers such as OpenRouter; leave unset for a local Ollama. |
 | `LLM_MODEL`               | `llm_model` | No      | `OLLAMA_MODEL`                               | Model name as the provider spells it, e.g. `openai/gpt-4o-mini` on OpenRouter or `llama3.1:8b` on Ollama. |
 | `DOCLYTICS_ZDR`           | `doclytics_zdr` | No      | "false"                                      | `true`: only route to OpenRouter zero-data-retention endpoints. A model without one fails instead of falling back. See [LLM providers](#llm-providers). |
-| `LLM_REASONING_EFFORT`    | `llm_reasoning_effort` | No | None | Sent as `reasoning_effort` with every request. `none` stops a thinking model (gemma4, qwen3.5, ...) from reasoning first: on Ollama's default 4096-token context it otherwise often runs out of tokens before it answers. Unset: the field is not sent. |
+| `LLM_REASONING_EFFORT`    | `llm_reasoning_effort` | No | None | Sent as `reasoning_effort` with every request. `none` stops a thinking model (gemma4, qwen3.5, ...) from reasoning first: on a 4096-token context it otherwise often runs out of tokens before it answers. Unset: the field is not sent. |
+| `LLM_CONTEXT_TOKENS`      | `llm_context_tokens` | No | Ollama: the context it runs the model with; other backends: no limit | Context of the model in tokens. Longer documents are cut to fit, see [Long documents](#long-documents). Set it for vLLM, LM Studio and hosted providers. |
 | `OLLAMA_HOST`             | `ollama_host` | No      | "localhost"                                  | Hostname of the Ollama service. Only used when `LLM_BASE_URL` is unset. |
 | `OLLAMA_PORT`             | `ollama_port` | No      | "11434"                                      | Port of the Ollama service. Only used when `LLM_BASE_URL` is unset. |
 | `OLLAMA_SECURE_ENDPOINT`  | `ollama_secure_endpoint` | No      | "false"                                      | Whether to use HTTPS (`true`) or HTTP (`false`) for Ollama. Only used when `LLM_BASE_URL` is unset. |
@@ -173,6 +174,22 @@ Doclytics talks to one OpenAI-compatible chat-completions endpoint. Ollama, Open
 **Key handling:** pass `LLM_API_KEY` through the environment from a secret store (Docker/Kubernetes secret, `.env` that is not committed). Doclytics sends it only to `LLM_BASE_URL` and never logs it. The paperless token is never sent to the LLM provider.
 
 **Zero data retention:** a hosted provider receives the full text of every document. `DOCLYTICS_ZDR=true` adds `"provider": {"zdr": true, "data_collection": "deny"}` to every request, so OpenRouter only routes to endpoints that retain no data ([list](https://openrouter.ai/api/v1/endpoints/zdr)). If the model has no such endpoint, OpenRouter answers 404, doclytics logs the error and leaves the document untagged; it never falls back to a retaining endpoint. The flag is OpenRouter-specific: other servers ignore the field (strict gateways may reject it with 400), so it gives no guarantee there and doclytics warns at startup. Accepted values: `true`/`false`, `1`/`0`, `yes`/`no`; anything else stops doclytics at startup.
+
+## Long documents
+
+Metadata, tag, document type and correspondent prompts are fitted to the model's context, with a quarter of it kept free for the answer (the [split check](#splitting-multi-document-scans) fits 4096 tokens by itself). A document that does not fit is sent as its first pages plus about its last page, with `[...]` in between.
+
+* **Ollama:** doclytics loads the model and reads the context it really runs with from `/api/ps`, before each prompt. That is `OLLAMA_CONTEXT_LENGTH`, the model's `num_ctx`, or Ollama's default for your VRAM. Where it is not reported (older versions, `OLLAMA_KEEP_ALIVE=0`), doclytics logs a warning and sends documents whole: set `LLM_CONTEXT_TOKENS`.
+* **Other backends:** set `LLM_CONTEXT_TOKENS`. Without it documents are sent whole.
+* Tokens are estimated from the characters, on the high side. If the backend still refuses a metadata or tag prompt (400 or 413), doclytics tries again with half the text, then a quarter.
+
+### Documents that fail
+
+When a document gets no metadata (the prompt is refused at every size, the answer is no usable JSON, or paperless rejects the metadata), doclytics logs the reason and leaves a note on it: `doclytics: failed 1x, next try from 2026-12-21: <reason>`. Runs before that date skip the document. The wait is 2 days, then 4, 8, 16 and at most 30. A new failure replaces the note and a success deletes it.
+
+* To try a document at once, delete its note. Do that too after you fixed a setting that made documents fail.
+* If the LLM backend is unreachable, over its limits (429, 402), failing at its gateway (502, 503) or does not answer a tiny test request either, the document is not to blame: it gets no note and the next run tries it again. The same goes for an unreachable paperless.
+* The paperless token needs permission to add and delete notes.
 
 ## Docker Integration
 
