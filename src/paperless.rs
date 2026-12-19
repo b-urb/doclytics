@@ -160,6 +160,10 @@ pub async fn auto_matched(client: &Client, base_url: &str, endpoint: &str, ids: 
     let url = reqwest::Url::parse_with_params(&format!("{}/api/{}/", base_url, endpoint), &[("id__in", list.as_str()), ("page_size", "100000")])?;
     let body: Value = client.get(url).send().await?.error_for_status()?.json().await?;
     let results = body["results"].as_array().ok_or_else(|| format!("{} list without results: {}", endpoint, body))?;
+    let hidden: Vec<u32> = ids.iter().copied().filter(|id| !results.iter().any(|r| r["id"] == *id)).collect();
+    if !hidden.is_empty() {
+        slog_scope::warn!("The token cannot see {} {:?}, so they count as set by hand", endpoint, hidden);
+    }
     Ok(results.iter().filter(|r| is_auto_matched(r)).filter_map(|r| r["id"].as_u64()).map(|id| id as u32).filter(|id| ids.contains(id)).collect())
 }
 
