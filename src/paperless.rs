@@ -151,6 +151,35 @@ pub async fn edit_pdf(client: &Client, base_url: &str, id: u32, groups: &[Vec<u3
     bulk_edit(client, base_url, id, "edit_pdf", serde_json::json!({"operations": operations, "delete_original": delete_original})).await
 }
 
+/// Those of `ids` that paperless assigns by itself: with a matching rule, or with its classifier. `endpoint` is `tags`, `document_types`, ...
+pub async fn auto_matched(client: &Client, base_url: &str, endpoint: &str, ids: &[u32]) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let url = reqwest::Url::parse_with_params(&format!("{}/api/{}/", base_url, endpoint), &[("id__in", list.as_str()), ("page_size", "100000")])?;
+    let body: Value = client.get(url).send().await?.error_for_status()?.json().await?;
+    let results = body["results"].as_array().ok_or_else(|| format!("{} list without results: {}", endpoint, body))?;
+    Ok(results.iter().filter(|r| is_auto_matched(r)).filter_map(|r| r["id"].as_u64()).map(|id| id as u32).filter(|id| ids.contains(id)).collect())
+}
+
+/// Paperless's algorithms: 0 never matches, 6 is the classifier, the others compare the text with `match` and never hit when it is empty.
+fn is_auto_matched(object: &Value) -> bool {
+    match object["matching_algorithm"].as_u64() {
+        None | Some(0) => false,
+        Some(6) => true,
+        Some(_) => object["match"].as_str().is_some_and(|m| !m.trim().is_empty()),
+    }
+}
+
+pub async fn patch_document(client: &Client, base_url: &str, id: u32, body: &Value) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let response = client.patch(format!("{}/api/documents/{}/", base_url, id)).json(body).send().await?;
+    if let Err(e) = response.error_for_status_ref() {
+        return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
+    }
+    Ok(())
+}
+
 pub async fn add_note(client: &Client, base_url: &str, id: u32, note: &str) -> Result<(), Box<dyn StdError + Send + Sync>> {
     let response = client.post(format!("{}/api/documents/{}/notes/", base_url, id)).json(&serde_json::json!({"note": note})).send().await?;
     if let Err(e) = response.error_for_status_ref() {
@@ -675,6 +704,13 @@ mod tests {
         let d = doc(vec![1, 2], serde_json::json!([]));
         let p = default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![2, 3, 3]).unwrap();
         assert_eq!(Value::Object(p), serde_json::json!({"tags": [1, 2, 3]}));
+    }
+
+    #[test]
+    fn only_rules_that_can_match_count_as_auto_matched() {
+        let auto = |algorithm: u8, pattern: &str| is_auto_matched(&serde_json::json!({"matching_algorithm": algorithm, "match": pattern}));
+        assert!(auto(4, "Rechnung") && auto(1, "invoice") && auto(6, ""));
+        assert!(!auto(0, "Rechnung") && !auto(1, ""));
     }
 
     #[test]
