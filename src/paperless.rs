@@ -378,7 +378,7 @@ pub async fn update_document_fields(
 
     payload.insert("custom_fields".to_string(), serde_json::json!(merge_custom_fields(&document.custom_fields, custom_fields)));
     if let Some(value) = metadata.get("title").and_then(|v| v.as_ref().and_then(|v| v.as_str())) {
-        payload.insert("title".to_string(), serde_json::json!(value));
+        payload.insert("title".to_string(), serde_json::json!(value.chars().take(128).collect::<String>()));
     }
     if payload.is_empty() {
         slog_scope::warn!("{}", "payload is empty, not updating fields");

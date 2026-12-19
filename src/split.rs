@@ -97,6 +97,7 @@ fn line_chars(pages: usize) -> usize {
 pub struct Fingerprint {
     line: String,
     printed: Option<Printed>,
+    starts: bool,
 }
 
 /// The page number printed on a page, with the total if it shows one: `2/3`.
@@ -133,7 +134,7 @@ pub fn fingerprint(answer: &str, text: &str, pages: usize) -> Option<Fingerprint
     if ["reference", "sender", "subject"].iter().all(|key| value(key).is_none()) {
         parts.push(page_text(text));
     }
-    Some(Fingerprint { line: parts.join(" | "), printed })
+    Some(Fingerprint { line: parts.join(" | "), printed, starts: flag("opening") })
 }
 
 fn page_text(text: &str) -> String {
@@ -147,15 +148,17 @@ const PAGES_APART: &str = "Pages that are apart are one document only if their p
     and sender show it: page 1/2 of a letter, then a page from someone else, then page 2/2 make two documents, not one. \
     List the pages of a document in the order of the scan.";
 
-/// Whether a page printed 1/2 is followed by another page while its 2/2 is elsewhere, behind a page that is no 1/2.
+/// Whether a page printed 1/2 is followed by another document's page while its 2/2 is elsewhere.
+/// A page without a total that starts nothing, such as a blank back, counts as part of the page before it.
 fn out_of_order(fingerprints: &[Fingerprint]) -> bool {
     let continues = |a: &Fingerprint, b: &Fingerprint| match (a.printed, b.printed) {
         (Some(a), Some(b)) => a.total.is_some() && a.total == b.total && b.page == a.page + 1,
         _ => false,
     };
-    fingerprints.iter().enumerate().any(|(i, page)| {
-        fingerprints.get(i + 1).is_none_or(|next| !continues(page, next))
-            && fingerprints.iter().enumerate().any(|(j, other)| continues(page, other) && (j == 0 || !continues(&fingerprints[j - 1], other)))
+    let pages: Vec<&Fingerprint> = fingerprints.iter().filter(|f| f.starts || f.printed.is_some_and(|p| p.total.is_some())).collect();
+    pages.iter().enumerate().any(|(i, page)| {
+        pages.get(i + 1).is_none_or(|next| !continues(page, next))
+            && pages.iter().enumerate().any(|(j, other)| continues(page, other) && (j == 0 || !continues(pages[j - 1], other)))
     })
 }
 
@@ -262,18 +265,22 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 
-/// Puts neighbouring pages of a group in their printed order, which the LLM often leaves as scanned: `3/5, 5/5, 4/5` becomes `3/5, 4/5, 5/5`.
-/// Only pages of one total whose numbers have no gap and no repeat are moved.
+/// Puts the pages of a group in their printed order, which the LLM often leaves as scanned: `3/5, 5/5, 4/5` becomes `3/5, 4/5, 5/5`.
+/// Only neighbours of one total whose numbers have no gap and no repeat are moved, each with the unnumbered pages behind it.
 fn sort_by_printed(groups: &mut [Vec<u32>], fingerprints: &[Fingerprint]) {
-    let printed = |page: u32| fingerprints.get(page as usize - 1).and_then(|f| f.printed);
-    let total = |page: u32| printed(page).and_then(|p| p.total);
+    let printed = |page: u32| fingerprints.get(page as usize - 1).and_then(|f| f.printed).filter(|p| p.total.is_some());
     for group in groups {
-        for run in group.chunk_by_mut(|&a, &b| total(a).is_some() && total(a) == total(b)) {
+        let mut blocks: Vec<&[u32]> = group.chunk_by(|_, &page| printed(page).is_none()).collect();
+        for run in blocks.chunk_by_mut(|a, b| printed(a[0]).map(|p| p.total) == printed(b[0]).map(|p| p.total)) {
             let mut sorted = run.to_vec();
-            sorted.sort_by_key(|&page| printed(page).map(|p| p.page));
-            if sorted.windows(2).all(|w| printed(w[1]).map(|p| p.page) == printed(w[0]).map(|p| p.page + 1)) {
+            sorted.sort_by_key(|block| printed(block[0]).map(|p| p.page));
+            if sorted.windows(2).all(|w| printed(w[1][0]).map(|p| p.page) == printed(w[0][0]).map(|p| p.page + 1)) {
                 run.copy_from_slice(&sorted);
             }
+        }
+        let sorted = blocks.concat();
+        if order_is_printed(std::slice::from_ref(&sorted), fingerprints) {
+            *group = sorted;
         }
     }
 }
@@ -302,7 +309,7 @@ async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -
     let mut failed = 0;
     for (i, text) in texts.iter().enumerate() {
         if !text.chars().any(char::is_alphanumeric) {
-            found.push(Fingerprint { line: "blank page".to_string(), printed: None });
+            found.push(Fingerprint { line: "blank page".to_string(), printed: None, starts: false });
             continue;
         }
         let mut answer = Err(String::new());
@@ -324,7 +331,7 @@ async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -
                     return Err(format!("no fingerprint of {} pages, last of page {}: {}", failed, i + 1, e));
                 }
                 slog_scope::warn!("Document {}: no fingerprint of page {}, using its first words: {}", id, i + 1, e);
-                Fingerprint { line: page_text(text), printed: None }
+                Fingerprint { line: page_text(text), printed: None, starts: false }
             }
         });
     }
@@ -600,7 +607,7 @@ mod tests {
 
     #[test]
     fn reordered_pages_need_printed_page_numbers() {
-        let scan = |pages: &[&str]| pages.iter().map(|page| Fingerprint { line: String::new(), printed: printed(page) }).collect::<Vec<_>>();
+        let scan = |pages: &[&str]| pages.iter().map(|page| Fingerprint { line: String::new(), printed: printed(page), starts: false }).collect::<Vec<_>>();
         let groups = vec![vec![1, 3], vec![2]];
         assert!(order_is_printed(&groups, &scan(&["1/2", "1", "Page 2 of 2"])));
         assert!(order_is_printed(&groups, &scan(&["1", "1/1", "2/2"])));
@@ -617,7 +624,7 @@ mod tests {
     #[test]
     fn fingerprint_keeps_what_the_page_shows() {
         let answer = r#"{"page": "2/3", "sender": "Stadtwerke\nMusterstadt", "recipient": "", "date": null, "reference": "4711]", "subject": "n/a", "opening": "true", "closing": false}"#;
-        assert_eq!(fingerprint(answer, "x", 2), Some(Fingerprint { line: "page 2/3 | starts | ref 4711] | from Stadtwerke Musterstadt".to_string(), printed: Some(Printed { page: 2, total: Some(3) }) }));
+        assert_eq!(fingerprint(answer, "x", 2), Some(Fingerprint { line: "page 2/3 | starts | ref 4711] | from Stadtwerke Musterstadt".to_string(), printed: Some(Printed { page: 2, total: Some(3) }), starts: true }));
         assert_eq!(fingerprint(r#"{"closing": true}"#, "Dear \n Ms Example", 2).unwrap().line, "ends | text: Dear Ms Example");
         assert_eq!(fingerprint("no idea", "x", 2), None);
         assert_eq!(fingerprint("[1]", "x", 2), None);
@@ -779,8 +786,9 @@ mod tests {
 
     #[test]
     fn printed_numbers_put_grouped_pages_in_order() {
+        // "*" stands for a page without a number that starts a document.
         let pages = |numbers: &[&str]| -> Vec<Fingerprint> {
-            numbers.iter().map(|n| Fingerprint { line: String::new(), printed: printed(n) }).collect()
+            numbers.iter().map(|n| Fingerprint { line: String::new(), printed: printed(n), starts: *n == "*" }).collect()
         };
         let sorted = |numbers: &[&str], mut groups: Vec<Vec<u32>>| {
             sort_by_printed(&mut groups, &pages(numbers));
@@ -792,10 +800,12 @@ mod tests {
         assert_eq!(sorted(&["1/2", "2/2", "1/2", "2/2"], vec![vec![1, 2, 3, 4]]), "1-4", "repeated numbers are two numberings");
         assert_eq!(sorted(&["1/5", "5/5", "3/5"], vec![vec![1, 2, 3]]), "1-3", "a gap: numbers are misread or pages missing");
         assert_eq!(sorted(&["2", "1"], vec![vec![1, 2]]), "1-2", "no totals");
+        assert_eq!(sorted(&["2/2", "", "1/2", "", "1/1"], vec![vec![1, 2, 3, 4], vec![5]]), "3-4+1-2,5", "blank backs move along");
+        assert_eq!(sorted(&["", "2/2", "1/2"], vec![vec![1, 2, 3]]), "1-3", "a cover letter without a number: the jump is not confirmed");
 
         for (numbers, apart) in [
-            (vec!["1/2", "", "2/2"], true), (vec!["2/2", "1/2"], true), (vec!["3/5", "5/5", "4/5"], true),
-            (vec!["1/2", "2/2", "1/2", "2/2"], false), (vec!["1/2", "", "1/2", "2/2"], false), (vec!["1/3", "", "1/2"], false), (vec!["1", "", "2"], false),
+            (vec!["1/2", "*", "2/2"], true), (vec!["1/2", "1/1", "2/2"], true), (vec!["2/2", "1/2"], true), (vec!["3/5", "5/5", "4/5"], true),
+            (vec!["1/2", "2/2", "1/2", "2/2"], false), (vec!["1/2", "", "2/2", "", "*"], false), (vec!["1/2", "", "1/2", "2/2"], false), (vec!["1/3", "", "1/2"], false), (vec!["1", "", "2"], false),
         ] {
             assert_eq!(out_of_order(&pages(&numbers)), apart, "{:?}", numbers);
             assert_eq!(group_prompt(&pages(&numbers)).contains(PAGES_APART), apart);
