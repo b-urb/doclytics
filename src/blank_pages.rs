@@ -25,7 +25,7 @@ pub fn page_texts(pdf: &[u8]) -> Result<Vec<String>, lopdf::Error> {
     doc.get_pages().keys().map(|&n| doc.extract_text(&[n])).collect()
 }
 
-fn is_blank(text: &str, threshold: usize) -> bool {
+pub fn is_blank(text: &str, threshold: usize) -> bool {
     non_whitespace(text) < threshold
 }
 

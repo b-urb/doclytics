@@ -104,23 +104,30 @@ pub async fn download_archive(client: &Client, base_url: &str, id: u32) -> Resul
     Ok(response.error_for_status()?.bytes().await?.to_vec())
 }
 
-pub async fn delete_pages(client: &Client, base_url: &str, id: u32, pages: &[u32]) -> Result<(), Box<dyn StdError + Send + Sync>> {
-    let body = serde_json::json!({"documents": [id], "method": "delete_pages", "parameters": {"pages": pages}});
-    let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
-    if let Err(e) = response.error_for_status_ref() {
-        return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
-    }
-    Ok(())
-}
-
-/// Returns paperless's answer: `task_id` when it queued the split (paperless 3), Null when the answer could not be read.
-pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &str, delete_originals: bool) -> Result<Value, Box<dyn StdError + Send + Sync>> {
-    let body = serde_json::json!({"documents": [id], "method": "split", "parameters": {"pages": pages, "delete_originals": delete_originals}});
+/// Returns paperless's answer: `task_id` when it queued the work (paperless 3), Null when the answer could not be read.
+async fn bulk_edit(client: &Client, base_url: &str, id: u32, method: &str, parameters: Value) -> Result<Value, Box<dyn StdError + Send + Sync>> {
+    let body = serde_json::json!({"documents": [id], "method": method, "parameters": parameters});
     let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
     if let Err(e) = response.error_for_status_ref() {
         return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
     }
     Ok(response.json().await.unwrap_or_default())
+}
+
+pub async fn delete_pages(client: &Client, base_url: &str, id: u32, pages: &[u32]) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    bulk_edit(client, base_url, id, "delete_pages", serde_json::json!({"pages": pages})).await.map(|_| ())
+}
+
+pub async fn split_document(client: &Client, base_url: &str, id: u32, pages: &str, delete_originals: bool) -> Result<Value, Box<dyn StdError + Send + Sync>> {
+    bulk_edit(client, base_url, id, "split", serde_json::json!({"pages": pages, "delete_originals": delete_originals})).await
+}
+
+/// Splits a document into page groups in any order, which `split` cannot. The token's user must own the document.
+pub async fn edit_pdf(client: &Client, base_url: &str, id: u32, groups: &[Vec<u32>], delete_original: bool) -> Result<Value, Box<dyn StdError + Send + Sync>> {
+    let operations: Vec<Value> = groups.iter().enumerate()
+        .flat_map(|(doc, pages)| pages.iter().map(move |page| serde_json::json!({"page": page, "doc": doc})))
+        .collect();
+    bulk_edit(client, base_url, id, "edit_pdf", serde_json::json!({"operations": operations, "delete_original": delete_original})).await
 }
 
 pub async fn add_note(client: &Client, base_url: &str, id: u32, note: &str) -> Result<(), Box<dyn StdError + Send + Sync>> {
