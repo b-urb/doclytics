@@ -135,7 +135,7 @@ async fn bulk_edit(client: &Client, base_url: &str, id: u32, method: &str, param
     let body = serde_json::json!({"documents": [id], "method": method, "parameters": parameters});
     let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
     if let Err(e) = response.error_for_status_ref() {
-        if matches!(response.status(), reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::GATEWAY_TIMEOUT) {
+        if matches!(response.status().as_u16(), 502 | 504 | 520..=524) {
             return Err(e.into());
         }
         return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
@@ -184,12 +184,14 @@ pub async fn auto_matched(client: &Client, base_url: &str, endpoint: &str, ids: 
 /// Paperless's algorithms: 0 never matches, 6 is the classifier, the others compare the text with `match` and never hit when it is empty.
 /// Paperless adds a tag's parents with it and drops its children with it, so a parent follows its children among `all`.
 fn is_auto_matched(object: &Value, all: &[Value]) -> bool {
+    if object["is_inbox_tag"] == true {
+        return false;
+    }
     let mut children = all.iter().filter(|o| o["parent"].is_u64() && o["parent"] == object["id"]).peekable();
     if children.peek().is_some() {
         return children.all(|child| is_auto_matched(child, all));
     }
     match object["matching_algorithm"].as_u64() {
-        _ if object["is_inbox_tag"] == true => false,
         None | Some(0) => false,
         Some(6) => true,
         Some(_) => object["match"].as_str().is_some_and(|m| !m.trim().is_empty()),
@@ -744,6 +746,8 @@ mod tests {
         let tags = [tag(1, None, 0), tag(2, Some(1), 4), tag(3, None, 4), tag(4, Some(3), 0)];
         let auto: Vec<bool> = tags.iter().map(|t| is_auto_matched(t, &tags)).collect();
         assert_eq!(auto, [true, true, false, false], "1 came with 2; removing 3 would remove 4, set by hand");
+        let inbox = serde_json::json!({"id": 1, "parent": null, "matching_algorithm": 0, "match": "", "is_inbox_tag": true});
+        assert!(!is_auto_matched(&inbox, &tags), "an inbox tag stays, whatever its children");
     }
 
     #[test]

@@ -547,7 +547,10 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         Err(e) => {
             slog_scope::error!("Document {}: split into pages {} failed: {}", id, pages, e);
             if may_have_been_accepted(&e) {
-                slog_scope::error!("Document {}: paperless may still split it, so {:?} stays cleared; left for a later run", id, matched);
+                slog_scope::error!("Document {}: paperless may still split it, so {:?} stays cleared and it is not split again", id, matched);
+                if let Err(e) = add_note(client, base_url, id, &format!("{}{}", SPLIT_NOTE, pages)).await {
+                    slog_scope::error!("Document {}: leaving its split note failed; a later run may split it again: {}", id, e);
+                }
                 return Outcome::Handled;
             }
             matched.restore(client, base_url, id).await;
@@ -790,6 +793,10 @@ mod tests {
                     ("GET", "/api/document_types/" | "/api/correspondents/" | "/api/tags/" | "/api/storage_paths/") => {
                         br#"{"results": [{"id": 5, "matching_algorithm": 4, "match": "Receipt"}, {"id": 6, "matching_algorithm": 6, "match": ""}, {"id": 7, "matching_algorithm": 0, "match": ""}]}"#.to_vec()
                     }
+                    ("POST", "/api/documents/1/notes/") => {
+                        edit_log.lock().unwrap().push(body);
+                        b"[]".to_vec()
+                    }
                     ("POST", "/api/documents/bulk_edit/") => {
                         edit_log.lock().unwrap().push(body);
                         if split_status != 200 {
@@ -875,15 +882,16 @@ mod tests {
         let (_, writes, _) = split_scan_writes(&scan, typed.clone(), false, 200).await;
         assert_eq!(writes[0], serde_json::json!({"document_type": null, "tags": [7]}), "cleared before the split, values set by hand kept");
         assert_eq!(writes[1]["method"], "split");
-        assert_eq!(writes.len(), 3);
-        assert_eq!(writes[2].as_object().unwrap().keys().collect::<Vec<_>>(), ["custom_fields"], "only marked tagged after the split");
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[3].as_object().unwrap().keys().collect::<Vec<_>>(), ["custom_fields"], "only marked tagged after the split");
 
         let (outcome, writes, _) = split_scan_writes(&scan, typed.clone(), false, 403).await;
         assert!(matches!(outcome, Outcome::Reread(_)));
         assert_eq!(writes[2..], [serde_json::json!({"document_type": 5, "tags": [7, 6]})], "put back when paperless refuses the split");
 
         let (outcome, writes, _) = split_scan_writes(&scan, typed, false, 504).await;
-        assert!(matches!(outcome, Outcome::Handled) && writes.len() == 2, "stays cleared while paperless may still split");
+        assert!(matches!(outcome, Outcome::Handled));
+        assert_eq!(writes[2..], [serde_json::json!({"note": "doclytics: split into pages 1-2,3"})], "stays cleared, and the note keeps a later run from splitting it twice");
     }
 
     #[test]
