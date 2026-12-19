@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
-use crate::paperless::{add_note, edit_pdf, get_document, original_checksum, split_document, update_document_fields, wait_for_task, TaskStatus};
+use crate::paperless::{add_note, edit_pdf, get_document, original_checksum, retry, split_document, update_document_fields, wait_for_task, TaskStatus};
 use crate::{extract_json_object, is_tagged, Document, Field, Mode};
 
 const PAGE_HEAD_CHARS: usize = 1500;
@@ -16,6 +16,7 @@ const GROUP_INSTRUCTION_CHARS: usize = 1400;
 const PAGE_LINE_CHARS: usize = 240;
 // ponytail: more pages leave each under about 110 characters of GROUP_PROMPT_CHARS; group in overlapping windows if longer scans matter.
 const MAX_PAGES: usize = 60;
+const LLM_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const SPLIT_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Start of the note doclytics leaves on a document it splits. The parts do not inherit notes, so it marks the original only.
 const SPLIT_NOTE: &str = "doclytics: split into pages ";
@@ -199,22 +200,25 @@ pub fn split_original(document: &Document) -> Option<u32> {
 }
 
 /// The original of a part doclytics made with `edit_pdf`. A PDF edited by hand is named alike, but its original has no split note.
-async fn edited_original(client: &Client, base_url: &str, document: &Document) -> Option<u32> {
-    let original = document.original_file_name.as_deref().and_then(edited_part_of).filter(|original| *original < document.id)?;
-    match get_document(client, base_url, original).await {
-        Ok(read) => split_note(&read).map(|_| original),
-        Err(e) => {
-            slog_scope::info!("Document {}: document {} it was made from is not readable, taking it for a part of a split: {}", document.id, original, e);
-            Some(original)
-        }
+/// Fails when paperless does not answer, so that the document waits for a later run.
+async fn edited_original(client: &Client, base_url: &str, document: &Document) -> Result<Option<u32>, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(original) = document.original_file_name.as_deref().and_then(edited_part_of).filter(|original| *original < document.id) else { return Ok(None) };
+    match retry(|| get_document(client, base_url, original)).await {
+        Ok(read) => Ok(split_note(&read).map(|_| original)),
+        Err(e) if matches!(http_status(&e), Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN)) => Ok(Some(original)),
+        Err(e) => Err(e),
     }
+}
+
+fn http_status(e: &Box<dyn std::error::Error + Send + Sync>) -> Option<reqwest::StatusCode> {
+    e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
 }
 
 /// Marks the original tagged from a fresh read, so changes made while waiting for the split are kept.
 async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: u32, delete_original: bool) {
     let fresh = match get_document(client, base_url, id).await {
         Ok(fresh) => fresh,
-        Err(e) if delete_original && e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) => return,
+        Err(e) if delete_original && http_status(&e) == Some(reqwest::StatusCode::NOT_FOUND) => return,
         Err(e) => {
             slog_scope::error!("Document {}: split, but reading it to mark it tagged failed; a later run processes it without splitting: {}", id, e);
             return;
@@ -241,12 +245,19 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
 }
 
 /// Whether printed page numbers confirm every place where a group skips or turns back:
-/// the page there carries the number after the group's last printed one, and no other total than the group showed so far.
+/// the page there carries the number after the group's last printed one, and no other total than this numbering showed so far.
 fn order_is_printed(groups: &[Vec<u32>], fingerprints: &[Fingerprint]) -> bool {
     let printed = |page: u32| fingerprints.get(page as usize - 1).and_then(|f| f.printed);
     groups.iter().all(|group| (1..group.len()).filter(|&i| group[i] != group[i - 1] + 1).all(|i| {
         let before = group[..i].iter().rev().find_map(|&page| printed(page));
-        let total = group[..i].iter().rev().find_map(|&page| printed(page)?.total);
+        // A printed 1 starts a new numbering, such as an invoice behind its cover letter.
+        let mut total = None;
+        for earlier in group[..i].iter().rev().filter_map(|&page| printed(page)) {
+            total = total.or(earlier.total);
+            if earlier.page == 1 {
+                break;
+            }
+        }
         matches!((before, printed(group[i])), (Some(a), Some(b)) if b.page == a.page + 1 && (total == b.total || total.is_none() || b.total.is_none()))
     }))
 }
@@ -261,7 +272,10 @@ async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -
             continue;
         }
         let mut answer = Err(String::new());
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(LLM_RETRY_WAIT).await;
+            }
             answer = generate_response(llm, &model.to_string(), page_prompt(text)).await.map_err(|e| e.to_string())
                 .and_then(|answer| fingerprint(&answer, text, texts.len()).ok_or_else(|| "the answer is no JSON object".to_string()));
             if answer.is_ok() {
@@ -321,7 +335,13 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
     let id = document.id;
     let original = match split_original(document) {
         Some(original) => Some(original),
-        None => edited_original(client, base_url, document).await,
+        None => match edited_original(client, base_url, document).await {
+            Ok(original) => original,
+            Err(e) => {
+                slog_scope::error!("Document {}: cannot read the document it was made from, left for a later run: {}", id, e);
+                return Outcome::Handled;
+            }
+        },
     };
     if let Some(original) = original {
         slog_scope::info!("Document {}: part of a split of document {}, split check skipped", id, original);
@@ -348,17 +368,17 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         slog_scope::info!("Document {}: more than {} pages, split check skipped", id, MAX_PAGES);
         return Outcome::Unchanged;
     }
-    let checksum = match original_checksum(client, base_url, id).await {
+    let checksum = match retry(|| original_checksum(client, base_url, id)).await {
         Ok(checksum) => checksum,
         Err(e) => {
-            slog_scope::warn!("Document {}: split check skipped, cannot read its checksum: {}", id, e);
-            return Outcome::Unchanged;
+            slog_scope::error!("Document {}: cannot read its checksum before the split check, left for a later run: {}", id, e);
+            return Outcome::Handled;
         }
     };
     let Some(texts) = read_pages(client, base_url, document, "split check").await else { return Outcome::Unchanged };
     let groups = find_groups(llm, model, id, &texts).await;
     // The calls above can take minutes: go on with a fresh copy, so changes made meanwhile are kept.
-    let fresh = match get_document(client, base_url, id).await {
+    let fresh = match retry(|| get_document(client, base_url, id)).await {
         Ok(fresh) => fresh,
         Err(e) => {
             slog_scope::error!("Document {}: reading it again after the split check failed, left for a later run: {}", id, e);
@@ -378,9 +398,15 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         return Outcome::Reread(fresh);
     }
     // Paperless may replace the file before it has read the new text.
-    let same_file = original_checksum(client, base_url, id).await.is_ok_and(|fresh| fresh == checksum);
+    let same_file = match retry(|| original_checksum(client, base_url, id)).await {
+        Ok(fresh) => fresh == checksum,
+        Err(e) => {
+            slog_scope::error!("Document {}: cannot read its checksum after the split check, not split into pages {}; left for a later run: {}", id, pages, e);
+            return Outcome::Handled;
+        }
+    };
     if !same_file || fresh.content != document.content || fresh.page_count != document.page_count || split_note(&fresh) != split_note(document) {
-        slog_scope::warn!("Document {}: its file changed or could not be confirmed during the split check, not split into pages {}; left for a later run", id, pages);
+        slog_scope::warn!("Document {}: its file or text changed during the split check, not split into pages {}; left for a later run", id, pages);
         return Outcome::Handled;
     }
     let result = if consecutive(&groups) {
@@ -546,6 +572,7 @@ mod tests {
         assert!(!order_is_printed(&groups, &scan(&["1/2", "1/3", "2/3"])), "another document's total");
         assert!(!order_is_printed(&groups, &scan(&["1/4", "1", "3/4"])), "a page is missing between");
         assert!(!order_is_printed(&[vec![1, 2, 5], vec![3, 4]], &scan(&["1/3", "2", "", "", "3/5"])), "a total shown earlier counts");
+        assert!(order_is_printed(&[vec![1, 2, 4], vec![3]], &scan(&["1/1", "1", "", "2/2"])), "an enclosure has its own total");
         assert!(order_is_printed(&[vec![1, 2, 5, 6], vec![3, 4]], &scan(&["1/2", "", "1/1", "", "2/2", ""])), "blank backs");
         assert!(order_is_printed(&[vec![1, 2], vec![3]], &scan(&["", "", ""])));
     }

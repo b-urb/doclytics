@@ -99,6 +99,20 @@ pub async fn get_document(
     Ok(response.error_for_status()?.json().await?)
 }
 
+/// Up to three attempts, so that one failed read does not cost a document its check.
+pub async fn retry<T, F: std::future::Future<Output = Result<T, Box<dyn StdError + Send + Sync>>>>(read: impl Fn() -> F) -> Result<T, Box<dyn StdError + Send + Sync>> {
+    for _ in 0..2 {
+        match read().await {
+            Err(e) if !e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status).is_some_and(|s| s.is_client_error()) => {
+                slog_scope::warn!("Reading from paperless failed, retrying: {}", e);
+            }
+            result => return result,
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    read().await
+}
+
 /// Changes with the document's file, also before paperless has read the new file's text.
 pub async fn original_checksum(client: &Client, base_url: &str, id: u32) -> Result<String, Box<dyn StdError + Send + Sync>> {
     let response = client.get(format!("{}/api/documents/{}/metadata/", base_url, id)).send().await?;
