@@ -220,6 +220,10 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
         let document = match split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
             split::Outcome::Handled => continue,
             split::Outcome::Unchanged => document,
+            split::Outcome::Reread(fresh) if is_tagged(&fresh, fields) => {
+                slog_scope::info!("Document {} was tagged during the split check, skipping", fresh.id);
+                continue;
+            }
             split::Outcome::Reread(fresh) => {
                 reread = fresh;
                 &reread
@@ -344,16 +348,28 @@ fn extract_json_object(input: &str) -> Result<String, String> {
     let mut brace_count = 0;
     let mut json_start = None;
     let mut json_end = None;
+    let mut in_string = false;
+    let mut escaped = false;
 
     for (i, c) in input.chars().enumerate() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
         match c {
+            '"' if brace_count > 0 => in_string = true,
             '{' | '[' => {
                 if brace_count == 0 {
                     json_start = Some(i);
                 }
                 brace_count += 1;
             }
-            '}' | ']' => {
+            '}' | ']' if brace_count > 0 => {
                 brace_count -= 1;
                 if brace_count == 0 {
                     json_end = Some(i);
@@ -547,6 +563,9 @@ mod tests {
             extract_json_object(json_array_str).unwrap(),
             "[1,2,3]"
         );
+
+        let brackets_in_strings = r#"Say "hi" ] {"a": "4711] \"}", "b": [1]} more"#;
+        assert_eq!(extract_json_object(brackets_in_strings).unwrap(), r#"{"a": "4711] \"}", "b": [1]}"#);
 
         let empty_json_str = "No JSON object or array here";
         assert!(extract_json_object(empty_json_str).is_err());

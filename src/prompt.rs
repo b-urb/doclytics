@@ -2,9 +2,6 @@ use crate::llm_api::{generate_response, LlmClient, LlmError};
 
 const CUT: &str = "\n[...]\n";
 const ATTEMPTS: usize = 3;
-/// With less text than this per page, a split check would guess.
-const MIN_PAGE_TOKENS: usize = 50;
-
 /// Thirds of a token, estimated high so that a fitted prompt fits without the model's tokenizer.
 fn weight(c: char) -> usize {
     match c {
@@ -15,12 +12,12 @@ fn weight(c: char) -> usize {
     }
 }
 
-pub fn tokens(text: &str) -> usize {
+fn tokens(text: &str) -> usize {
     text.chars().map(weight).sum::<usize>().div_ceil(3)
 }
 
 /// Tokens a prompt may use: the context less room for the answer.
-pub fn budget(context: usize) -> usize {
+fn budget(context: usize) -> usize {
     context - context / 4
 }
 
@@ -34,7 +31,7 @@ fn run_length(chars: impl Iterator<Item = char>, room: usize) -> usize {
     }).map(char::len_utf8).sum()
 }
 
-pub fn head(text: &str, room: usize) -> &str {
+fn head(text: &str, room: usize) -> &str {
     &text[..run_length(text.chars(), room)]
 }
 
@@ -43,7 +40,7 @@ fn tail(text: &str, room: usize) -> &str {
 }
 
 /// The whole text when it fits into `room` tokens, else its start and its last page. Paperless's content has no page breaks, so the last page is taken as one and a half average ones.
-pub fn fit(text: &str, pages: Option<usize>, room: usize) -> String {
+fn fit(text: &str, pages: Option<usize>, room: usize) -> String {
     let total = tokens(text);
     if total <= room {
         return text.to_string();
@@ -51,16 +48,6 @@ pub fn fit(text: &str, pages: Option<usize>, room: usize) -> String {
     let room = room.saturating_sub(tokens(CUT));
     let last_page = (total * 3 / 2 / pages.unwrap_or(1).max(1)).min(room / 4);
     format!("{}{}{}", head(text, room - last_page), CUT, tail(text, last_page))
-}
-
-/// Tokens of text each page gets in a split check, None without a known context.
-pub fn page_room(instructions: &str, pages: usize, context: Option<usize>) -> Result<Option<usize>, String> {
-    let Some(context) = context else { return Ok(None) };
-    let room = budget(context).saturating_sub(tokens(instructions)) / pages.max(1);
-    if room < MIN_PAGE_TOKENS {
-        return Err(format!("{} pages leave {} tokens per page in a context of {} tokens, too few to tell documents apart", pages, room, context));
-    }
-    Ok(Some(room))
 }
 
 /// Asks about a document, with as much of its text as the context holds. A prompt the backend still refuses is sent again with half the text.
@@ -103,12 +90,5 @@ mod tests {
         }
         assert_eq!(fit("short €", None, 100), "short €");
         assert!(tokens(&fit(&text, None, 0)) <= tokens(CUT));
-    }
-
-    #[test]
-    fn page_room_needs_enough_text_per_page() {
-        assert_eq!(page_room("x", 30, None), Ok(None));
-        assert!(page_room("x", 30, Some(4096)).unwrap().unwrap() >= MIN_PAGE_TOKENS);
-        assert!(page_room("x", 30, Some(1024)).unwrap_err().contains("30 pages"));
     }
 }
