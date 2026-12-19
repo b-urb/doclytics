@@ -1,6 +1,6 @@
 use reqwest::Client;
 use serde_json::Value;
-use crate::blank_pages::{is_blank, read_pages};
+use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
 use crate::paperless::{add_note, edit_pdf, get_document, split_document, update_document_fields, wait_for_task, TaskStatus};
@@ -9,12 +9,13 @@ use crate::{extract_json_object, Document, Field, Mode};
 const PAGE_HEAD_CHARS: usize = 1500;
 const PAGE_TAIL_CHARS: usize = 700;
 const FIELD_CHARS: usize = 40;
-const BLANK_PAGE_CHARS: usize = 10;
 /// About 3200 tokens at 2.5 characters each, which leaves a 4096-token context room for the answer.
 const GROUP_PROMPT_CHARS: usize = 8000;
+/// Room for the instructions in the group prompt; the rest is shared between the page lines.
+const GROUP_INSTRUCTION_CHARS: usize = 1400;
 const PAGE_LINE_CHARS: usize = 240;
-// ponytail: more pages leave each under about 65 characters of GROUP_PROMPT_CHARS; group in overlapping windows if longer scans matter.
-const MAX_PAGES: usize = 100;
+// ponytail: more pages leave each under about 110 characters of GROUP_PROMPT_CHARS; group in overlapping windows if longer scans matter.
+const MAX_PAGES: usize = 60;
 const SPLIT_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Start of the note doclytics leaves on a document it splits. The parts do not inherit notes, so it marks the original only.
 const SPLIT_NOTE: &str = "doclytics: split into pages ";
@@ -24,7 +25,7 @@ pub enum Outcome {
     Handled,
     /// Not split: process the document as read.
     Unchanged,
-    /// Not split after a wait: process this fresh copy, which keeps changes made meanwhile.
+    /// Not split after LLM calls or a wait: process this fresh copy, which keeps changes made meanwhile.
     Reread(Document),
 }
 
@@ -86,29 +87,48 @@ pub fn page_prompt(text: &str) -> String {
     )
 }
 
-/// One line for stage 2 from stage 1's answer, or from the page text when the answer is missing or unusable.
-pub fn fingerprint(answer: Option<&str>, text: &str) -> String {
-    let fields = answer.and_then(|a| extract_json_object(a).ok())
-        .and_then(|json| serde_json::from_str::<serde_json::Map<String, Value>>(&json).ok())
-        .unwrap_or_default();
+fn line_chars(pages: usize) -> usize {
+    ((GROUP_PROMPT_CHARS - GROUP_INSTRUCTION_CHARS) / pages.max(1)).saturating_sub(1).min(PAGE_LINE_CHARS)
+}
+
+/// What stage 2 sees of a page, and the page number printed on it.
+#[derive(Debug, PartialEq)]
+pub struct Fingerprint {
+    line: String,
+    printed: Option<u32>,
+}
+
+/// Reads stage 1's answer. None when it is no JSON object.
+pub fn fingerprint(answer: &str, text: &str, pages: usize) -> Option<Fingerprint> {
+    let fields: serde_json::Map<String, Value> = serde_json::from_str(&extract_json_object(answer).ok()?).ok()?;
+    let field_chars = (line_chars(pages) / 5).min(FIELD_CHARS);
     let value = |key: &str| match fields.get(key) {
-        Some(Value::String(v)) => Some(clamp(v, FIELD_CHARS)).filter(|v| !matches!(v.to_lowercase().as_str(), "" | "n/a" | "none" | "null" | "unknown")),
+        Some(Value::String(v)) => Some(clamp(v, field_chars)).filter(|v| !matches!(v.to_lowercase().as_str(), "" | "n/a" | "none" | "null" | "unknown")),
         Some(Value::Number(v)) => Some(v.to_string()),
         _ => None,
     };
     let flag = |key: &str| fields.get(key).is_some_and(|v| v == &Value::Bool(true) || v.as_str().is_some_and(|v| v.eq_ignore_ascii_case("true")));
+    let page = value("page");
+    let printed = page.as_deref().and_then(|p| p.split(|c: char| !c.is_ascii_digit()).find_map(number));
     let mut parts: Vec<String> = Vec::new();
-    parts.extend(value("page").map(|v| format!("page {}", v)));
+    parts.extend(page.map(|v| format!("page {}", v)));
     parts.extend(flag("opening").then(|| "starts".to_string()));
     parts.extend(flag("closing").then(|| "ends".to_string()));
-    for (key, label) in [("sender", "from"), ("reference", "ref"), ("subject", "about"), ("date", "dated"), ("recipient", "to")] {
+    for (key, label) in [("reference", "ref"), ("sender", "from"), ("subject", "about"), ("date", "dated"), ("recipient", "to")] {
         parts.extend(value(key).map(|v| format!("{} {}", label, v)));
     }
-    if parts.is_empty() { format!("text: {}", clamp(text, PAGE_LINE_CHARS)) } else { parts.join(" | ") }
+    if ["reference", "sender", "subject"].iter().all(|key| value(key).is_none()) {
+        parts.push(page_text(text));
+    }
+    Some(Fingerprint { line: parts.join(" | "), printed })
+}
+
+fn page_text(text: &str) -> String {
+    format!("text: {}", clamp(text, PAGE_LINE_CHARS))
 }
 
 /// Stage 2: asks for the groups. Its size depends on the number of pages only and stays within GROUP_PROMPT_CHARS.
-pub fn group_prompt(fingerprints: &[String]) -> String {
+pub fn group_prompt(fingerprints: &[Fingerprint]) -> String {
     let pages = fingerprints.len();
     let mut prompt = format!(
         "One scanned PDF has {} pages. It may hold several separate documents (letters, invoices, contracts, ...) that were scanned together. \
@@ -123,9 +143,8 @@ pub fn group_prompt(fingerprints: &[String]) -> String {
         No other text.\n\n",
         pages, pages
     );
-    let line_chars = (GROUP_PROMPT_CHARS.saturating_sub(prompt.chars().count()) / pages.max(1)).saturating_sub(1).min(PAGE_LINE_CHARS);
     for (i, fingerprint) in fingerprints.iter().enumerate() {
-        prompt.push_str(&clamp(&format!("{}: {}", i + 1, fingerprint), line_chars));
+        prompt.push_str(&clamp(&format!("{}: {}", i + 1, fingerprint.line), line_chars(pages)));
         prompt.push('\n');
     }
     prompt
@@ -161,13 +180,19 @@ pub fn edited_part_of(original_file_name: &str) -> Option<u32> {
     number(n).and(number(id))
 }
 
-/// The original of a part of an earlier split: the part is named like one, its original is older, and it has no more pages than the range (blank page removal may drop some).
+/// The original of a part made by `split`: the part is named like one, its original is older, and it has no more pages than the range (blank page removal may drop some).
 pub fn split_original(document: &Document) -> Option<u32> {
-    let name = document.original_file_name.as_deref()?;
-    let original = edited_part_of(name).or_else(|| {
-        part_of(name).filter(|(_, first, last)| first <= last && document.page_count.map_or(true, |n| n as u32 <= last - first + 1)).map(|p| p.0)
-    })?;
-    (original < document.id).then_some(original)
+    let (original, first, last) = part_of(document.original_file_name.as_deref()?)?;
+    (original < document.id && first <= last && document.page_count.map_or(true, |n| n as u32 <= last - first + 1)).then_some(original)
+}
+
+/// The original of a part doclytics made with `edit_pdf`. A PDF edited by hand is named alike, but its original has no split note.
+async fn edited_original(client: &Client, base_url: &str, document: &Document) -> Option<u32> {
+    let original = document.original_file_name.as_deref().and_then(edited_part_of).filter(|original| *original < document.id)?;
+    match get_document(client, base_url, original).await {
+        Ok(read) => split_note(&read).map(|_| original),
+        Err(_) => Some(original), // deleted after the split, or unreadable: better not split twice
+    }
 }
 
 /// Marks the original tagged from a fresh read, so changes made while waiting for the split are kept.
@@ -200,23 +225,68 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 
-async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -> Vec<String> {
-    let mut lines = Vec::new();
+/// Whether the printed page numbers confirm every place where a group skips or turns back.
+fn order_is_printed(groups: &[Vec<u32>], fingerprints: &[Fingerprint]) -> bool {
+    let printed = |page: u32| fingerprints.get(page as usize - 1).and_then(|f| f.printed);
+    groups.iter().flat_map(|g| g.windows(2)).filter(|w| w[1] != w[0] + 1)
+        .all(|w| matches!((printed(w[0]), printed(w[1])), (Some(a), Some(b)) if a < b))
+}
+
+/// Stage 1 for all pages. Fails when more than one page in ten gives no fingerprint: the groups would be guesses.
+async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -> Result<Vec<Fingerprint>, String> {
+    let mut found = Vec::new();
+    let mut failed = 0;
     for (i, text) in texts.iter().enumerate() {
-        if is_blank(text, BLANK_PAGE_CHARS) {
-            lines.push("blank page".to_string());
+        if text.trim().is_empty() {
+            found.push(Fingerprint { line: "blank page".to_string(), printed: None });
             continue;
         }
-        let answer = match generate_response(llm, &model.to_string(), page_prompt(text)).await {
-            Ok(answer) => Some(answer),
+        let answer = generate_response(llm, &model.to_string(), page_prompt(text)).await.map_err(|e| e.to_string())
+            .and_then(|answer| fingerprint(&answer, text, texts.len()).ok_or_else(|| "the answer is no JSON object".to_string()));
+        found.push(match answer {
+            Ok(fingerprint) => fingerprint,
             Err(e) => {
-                slog_scope::warn!("Document {}: split check could not read page {} with the LLM, using its first words: {}", id, i + 1, e);
-                None
+                failed += 1;
+                if failed * 10 > texts.len() {
+                    return Err(format!("no fingerprint of {} pages, last of page {}: {}", failed, i + 1, e));
+                }
+                slog_scope::warn!("Document {}: no fingerprint of page {}, using its first words: {}", id, i + 1, e);
+                Fingerprint { line: page_text(text), printed: None }
             }
-        };
-        lines.push(fingerprint(answer.as_deref(), text));
+        });
     }
-    lines
+    Ok(found)
+}
+
+/// The page groups the LLM finds, None when it fails or answers nonsense.
+async fn find_groups(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -> Option<Vec<Vec<u32>>> {
+    let fingerprints = match fingerprints(llm, model, id, texts).await {
+        Ok(fingerprints) => fingerprints,
+        Err(e) => {
+            slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
+            return None;
+        }
+    };
+    let prompt = group_prompt(&fingerprints);
+    slog_scope::debug!("Document {}: split prompt: {}", id, prompt);
+    let answer = match generate_response(llm, &model.to_string(), prompt).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
+            return None;
+        }
+    };
+    let groups = page_groups(&answer, texts.len()).and_then(|groups| {
+        if order_is_printed(&groups, &fingerprints) { Ok(groups) } else { Err(format!("groups {} reorder pages without printed page numbers that show it", ranges(&groups))) }
+    });
+    match groups {
+        Ok(groups) => Some(groups),
+        Err(e) => {
+            slog_scope::warn!("Document {}: invalid split answer from LLM, nothing changed: {}", id, e);
+            slog_scope::debug!("Split answer was: {}", answer);
+            None
+        }
+    }
 }
 
 pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient, model: &str, fields: &Vec<Field>, document: &Document, config: Config) -> Outcome {
@@ -224,7 +294,11 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         return Outcome::Unchanged;
     }
     let id = document.id;
-    if let Some(original) = split_original(document) {
+    let original = match split_original(document) {
+        Some(original) => Some(original),
+        None => edited_original(client, base_url, document).await,
+    };
+    if let Some(original) = original {
         slog_scope::info!("Document {}: part of a split of document {}, split check skipped", id, original);
         return Outcome::Unchanged;
     }
@@ -250,31 +324,27 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         return Outcome::Unchanged;
     }
     let Some(texts) = read_pages(client, base_url, document, "split check").await else { return Outcome::Unchanged };
-    let prompt = group_prompt(&fingerprints(llm, model, id, &texts).await);
-    slog_scope::debug!("Document {}: split prompt: {}", id, prompt);
-    let answer = match generate_response(llm, &model.to_string(), prompt).await {
-        Ok(answer) => answer,
+    let groups = find_groups(llm, model, id, &texts).await;
+    // The calls above can take minutes: go on with a fresh copy, so changes made meanwhile are kept.
+    let fresh = match get_document(client, base_url, id).await {
+        Ok(fresh) => fresh,
         Err(e) => {
-            slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
-            return Outcome::Unchanged;
+            slog_scope::error!("Document {}: reading it again after the split check failed, left for a later run: {}", id, e);
+            return Outcome::Handled;
         }
     };
-    let groups = match page_groups(&answer, texts.len()) {
-        Ok(groups) => groups,
-        Err(e) => {
-            slog_scope::warn!("Document {}: invalid split answer from LLM, nothing changed: {}", id, e);
-            slog_scope::debug!("Split answer was: {}", answer);
-            return Outcome::Unchanged;
-        }
+    let Some(groups) = groups.filter(|groups| groups.len() > 1) else {
+        slog_scope::debug!("Document {}: not split", id);
+        return Outcome::Reread(fresh);
     };
-    if groups.len() < 2 {
-        slog_scope::debug!("Document {}: one topic, not split", id);
-        return Outcome::Unchanged;
-    }
     let pages = ranges(&groups);
     if config.split == Action::DryRun {
         slog_scope::info!("Document {}: would split into pages {} (dry run)", id, pages);
-        return Outcome::Unchanged;
+        return Outcome::Reread(fresh);
+    }
+    if fresh.modified != document.modified || fresh.page_count != document.page_count {
+        slog_scope::warn!("Document {}: changed during the split check, not split into pages {}; left for a later run", id, pages);
+        return Outcome::Handled;
     }
     let result = if consecutive(&groups) {
         split_document(client, base_url, id, &pages, config.delete_original).await
@@ -285,7 +355,7 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         Ok(answer) => answer,
         Err(e) => {
             slog_scope::error!("Document {}: split into pages {} failed: {}", id, pages, e);
-            return Outcome::Unchanged;
+            return Outcome::Reread(fresh);
         }
     };
     slog_scope::info!("Document {}: split requested into pages {} (delete original: {})", id, pages, config.delete_original);
@@ -388,10 +458,9 @@ mod tests {
         assert!(split_original(&doc(1088, "2026-12-18-07-51-15.pdf", 3)).is_none());
         assert!(split_original(&doc(1088, "1085_3-5.png", 3)).is_none());
         assert_eq!(part_of("1085_+3-5.pdf"), None);
-        assert_eq!(split_original(&doc(1088, "1085_edit_2.pdf", 3)), Some(1085));
-        assert!(split_original(&doc(1085, "1088_edit_2.pdf", 3)).is_none(), "the original must be older");
-        assert!(split_original(&doc(1088, "1085_edited.pdf", 3)).is_none());
-        assert!(split_original(&doc(1088, "my_edit_2.pdf", 3)).is_none());
+        assert_eq!(edited_part_of("1085_edit_2.pdf"), Some(1085));
+        assert_eq!(edited_part_of("1085_edited.pdf"), None);
+        assert_eq!(edited_part_of("my_edit_2.pdf"), None);
     }
 
     #[test]
@@ -430,21 +499,34 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_falls_back_to_the_page_text() {
-        let answer = r#"{"page": "2/3", "sender": "Stadtwerke\nMusterstadt", "recipient": "", "date": null, "reference": 4711, "subject": "n/a", "opening": "true", "closing": false}"#;
-        assert_eq!(fingerprint(Some(answer), "x"), "page 2/3 | starts | from Stadtwerke Musterstadt | ref 4711");
-        for answer in [None, Some("no idea"), Some("[1]"), Some("{}")] {
-            assert_eq!(fingerprint(answer, "Dear \n Ms Example"), "text: Dear Ms Example");
-        }
+    fn reordered_pages_need_printed_page_numbers() {
+        let scan = |printed: &[Option<u32>]| printed.iter().map(|&printed| Fingerprint { line: String::new(), printed }).collect::<Vec<_>>();
+        let groups = vec![vec![1, 3], vec![2]];
+        assert!(order_is_printed(&groups, &scan(&[Some(1), Some(1), Some(2)])));
+        assert!(!order_is_printed(&groups, &scan(&[Some(2), Some(1), Some(1)])));
+        assert!(!order_is_printed(&groups, &scan(&[Some(1), None, None])));
+        assert!(order_is_printed(&[vec![1, 2], vec![3]], &scan(&[None, None, None])));
+    }
+
+    #[test]
+    fn fingerprint_keeps_what_the_page_shows() {
+        let answer = r#"{"page": "2/3", "sender": "Stadtwerke\nMusterstadt", "recipient": "", "date": null, "reference": "4711]", "subject": "n/a", "opening": "true", "closing": false}"#;
+        assert_eq!(fingerprint(answer, "x", 2), Some(Fingerprint { line: "page 2/3 | starts | ref 4711] | from Stadtwerke Musterstadt".to_string(), printed: Some(2) }));
+        assert_eq!(fingerprint(r#"{"closing": true}"#, "Dear \n Ms Example", 2).unwrap().line, "ends | text: Dear Ms Example");
+        assert_eq!(fingerprint("no idea", "x", 2), None);
+        assert_eq!(fingerprint("[1]", "x", 2), None);
     }
 
     #[test]
     fn prompts_fit_a_4096_token_context() {
         assert!(page_prompt(&"ä".repeat(50_000)).chars().count() < 4000);
+        let long = "x".repeat(500);
+        let answer = serde_json::json!({"page": "1/2", "sender": long, "reference": "R".repeat(20), "subject": long, "date": long, "recipient": long, "opening": true, "closing": true}).to_string();
         for pages in [2, 14, 40, MAX_PAGES] {
-            let prompt = group_prompt(&vec!["x".repeat(5000); pages]);
+            let prompt = group_prompt(&(0..pages).map(|_| fingerprint(&answer, "", pages).unwrap()).collect::<Vec<_>>());
             assert!(prompt.chars().count() <= GROUP_PROMPT_CHARS, "{} pages: {}", pages, prompt.chars().count());
-            assert!(prompt.contains(&format!("\n{}: xxxx", pages)));
+            let last = prompt.lines().last().unwrap();
+            assert!(last.starts_with(&format!("{}: page 1/2 | starts | ends | ref {} | from xx", pages, "R".repeat(20))) && last.contains("about xx"), "{}", last);
         }
     }
 
@@ -456,8 +538,9 @@ mod tests {
     }
 
     /// Runs the whole split check against a stub paperless and a stub LLM that only knows what the prompts show.
-    /// Returns the body of the `bulk_edit` request and the length of the longest prompt.
-    async fn split_scan(scan: &Scan) -> (Value, usize) {
+    /// `modified` is the document's date when read again after the LLM calls; `failing` makes the LLM fail on every page.
+    /// Returns the outcome, the bodies of the `bulk_edit` requests and the length of the longest prompt.
+    async fn split_scan(scan: &Scan, modified: &str, failing: bool) -> (Outcome, Vec<Value>, usize) {
         use axum::http::{Method, StatusCode, Uri};
         use std::sync::{Arc, Mutex};
         let length = |letter: usize| scan.iter().filter(|p| p.0 == letter).count();
@@ -474,7 +557,11 @@ mod tests {
         });
         let edits: Arc<Mutex<Vec<Value>>> = Default::default();
         let longest: Arc<Mutex<usize>> = Default::default();
-        let (edit_log, prompt_log, answer_document) = (edits.clone(), longest.clone(), document.to_string());
+        let (edit_log, prompt_log, answer_document) = (edits.clone(), longest.clone(), {
+            let mut read_again = document.clone();
+            read_again["modified"] = modified.into();
+            read_again.to_string()
+        });
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: axum::body::Bytes| {
             let (edit_log, prompt_log) = (edit_log.clone(), prompt_log.clone());
             let (document, scan_pdf) = (answer_document.clone(), scan_pdf.clone());
@@ -486,6 +573,7 @@ mod tests {
                         edit_log.lock().unwrap().push(body);
                         br#"{"result": "OK"}"#.to_vec()
                     }
+                    ("POST", "/v1/chat/completions") if failing => return (StatusCode::TOO_MANY_REQUESTS, Vec::new()),
                     ("POST", "/v1/chat/completions") => {
                         let prompt = body.pointer("/messages/0/content").and_then(Value::as_str).unwrap();
                         let mut longest = prompt_log.lock().unwrap();
@@ -503,11 +591,9 @@ mod tests {
         let llm_config = crate::llm_api::LlmConfig::from_vars(|k| (k == "LLM_BASE_URL").then(|| format!("{}/v1", base_url))).unwrap();
         let config = Config { split: Action::On, delete_original: false };
         let outcome = split_if_multiple(&Client::new(), &base_url, &LlmClient::new(&llm_config), "m", &vec![], &serde_json::from_value(document).unwrap(), config).await;
-        assert!(matches!(outcome, Outcome::Handled));
-        let edits = edits.lock().unwrap();
-        assert_eq!(edits.len(), 1);
+        let edits = edits.lock().unwrap().clone();
         let longest = *longest.lock().unwrap();
-        (edits[0].clone(), longest)
+        (outcome, edits, longest)
     }
 
     fn stub_llm(prompt: &str) -> String {
@@ -535,8 +621,9 @@ mod tests {
     async fn mixed_14_page_scan_is_split_by_letter() {
         let mut scan = letter_pages(&[1, 1, 3, 2, 4, 3]);
         scan.swap(3, 6);
-        let (body, longest) = split_scan(&scan).await;
-        assert!(longest <= GROUP_PROMPT_CHARS);
+        let (outcome, edits, longest) = split_scan(&scan, "", false).await;
+        assert!(matches!(outcome, Outcome::Handled) && edits.len() == 1 && longest <= GROUP_PROMPT_CHARS);
+        let body = &edits[0];
         assert_eq!(body["method"], "edit_pdf");
         let operations: Vec<(u64, u64)> = body["parameters"]["operations"].as_array().unwrap().iter()
             .map(|op| (op["doc"].as_u64().unwrap(), op["page"].as_u64().unwrap())).collect();
@@ -546,8 +633,9 @@ mod tests {
 
     #[tokio::test]
     async fn long_40_page_scan_is_split_by_letter() {
-        let (body, longest) = split_scan(&letter_pages(&[2, 1, 5, 10, 3, 1, 8, 6, 4])).await;
-        assert!(longest <= GROUP_PROMPT_CHARS);
+        let (outcome, edits, longest) = split_scan(&letter_pages(&[2, 1, 5, 10, 3, 1, 8, 6, 4]), "", false).await;
+        assert!(matches!(outcome, Outcome::Handled) && edits.len() == 1 && longest <= GROUP_PROMPT_CHARS);
+        let body = &edits[0];
         assert_eq!(body["method"], "split");
         assert_eq!(body["parameters"]["pages"], "1-2,3,4-8,9-18,19-21,22,23-30,31-36,37-40");
     }
@@ -562,5 +650,13 @@ mod tests {
         assert_eq!(config(&[("DOCLYTICS_SPLIT_DOCUMENTS", "dry-run"), ("DOCLYTICS_SPLIT_DELETE_ORIGINAL", "true")]).unwrap(), Config { split: Action::DryRun, delete_original: true });
         assert!(config(&[("DOCLYTICS_SPLIT_DOCUMENTS", "maybe")]).is_err());
         assert!(config(&[("DOCLYTICS_SPLIT_DELETE_ORIGINAL", "dry-run")]).is_err());
+    }
+
+    #[tokio::test]
+    async fn changed_document_or_failing_llm_is_not_split() {
+        let (outcome, edits, _) = split_scan(&letter_pages(&[2, 1]), "later", false).await;
+        assert!(matches!(outcome, Outcome::Handled) && edits.is_empty());
+        let (outcome, edits, _) = split_scan(&letter_pages(&[2, 1]), "later", true).await;
+        assert!(matches!(outcome, Outcome::Reread(fresh) if fresh.modified == "later") && edits.is_empty());
     }
 }
