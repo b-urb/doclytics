@@ -125,11 +125,19 @@ pub async fn download_archive(client: &Client, base_url: &str, id: u32) -> Resul
     Ok(response.error_for_status()?.bytes().await?.to_vec())
 }
 
+/// Whether paperless may have accepted a `bulk_edit` that failed: the answer got lost on the way back.
+pub fn may_have_been_accepted(e: &Box<dyn StdError + Send + Sync>) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| !e.is_connect() && !e.is_builder())
+}
+
 /// Returns paperless's answer: `task_id` when it queued the work (paperless 3), Null when the answer could not be read.
 async fn bulk_edit(client: &Client, base_url: &str, id: u32, method: &str, parameters: Value) -> Result<Value, Box<dyn StdError + Send + Sync>> {
     let body = serde_json::json!({"documents": [id], "method": method, "parameters": parameters});
     let response = client.post(format!("{}/api/documents/bulk_edit/", base_url)).json(&body).send().await?;
     if let Err(e) = response.error_for_status_ref() {
+        if matches!(response.status().as_u16(), 502 | 504 | 520..=524) {
+            return Err(e.into());
+        }
         return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
     }
     Ok(response.json().await.unwrap_or_default())
@@ -149,6 +157,53 @@ pub async fn edit_pdf(client: &Client, base_url: &str, id: u32, groups: &[Vec<u3
         .flat_map(|(doc, pages)| pages.iter().map(move |page| serde_json::json!({"page": page, "doc": doc})))
         .collect();
     bulk_edit(client, base_url, id, "edit_pdf", serde_json::json!({"operations": operations, "delete_original": delete_original})).await
+}
+
+/// Those of `ids` that paperless assigns by itself: with a matching rule, or with its classifier. `endpoint` is `tags`, `document_types`, ...
+pub async fn auto_matched(client: &Client, base_url: &str, endpoint: &str, ids: &[u32]) -> Result<Vec<u32>, Box<dyn StdError + Send + Sync>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let url = reqwest::Url::parse_with_params(&format!("{}/api/{}/", base_url, endpoint), &[("id__in", list.as_str()), ("page_size", "100000")])?;
+    let response = client.get(url).send().await?;
+    let body: Value = if response.status() == reqwest::StatusCode::FORBIDDEN {
+        serde_json::json!({"results": []})
+    } else {
+        response.error_for_status()?.json().await?
+    };
+    let results: Vec<Value> = body["results"].as_array().ok_or_else(|| format!("{} list without results: {}", endpoint, body))?
+        .iter().filter(|r| ids.iter().any(|id| r["id"] == *id)).cloned().collect();
+    let hidden: Vec<u32> = ids.iter().copied().filter(|id| !results.iter().any(|r| r["id"] == *id)).collect();
+    if !hidden.is_empty() {
+        slog_scope::warn!("The token cannot see {} {:?}, so they count as set by hand", endpoint, hidden);
+    }
+    Ok(results.iter().filter(|r| is_auto_matched(r, &results)).filter_map(|r| r["id"].as_u64()).map(|id| id as u32).collect())
+}
+
+/// Paperless's algorithms: 0 never matches, 6 is the classifier, the others compare the text with `match` and never hit when it is empty.
+/// Paperless adds a tag's parents with it and drops its children with it, so a parent follows its children among `all`.
+fn is_auto_matched(object: &Value, all: &[Value]) -> bool {
+    if object["is_inbox_tag"] == true {
+        return false;
+    }
+    let mut children = all.iter().filter(|o| o["parent"].is_u64() && o["parent"] == object["id"]).peekable();
+    if children.peek().is_some() {
+        return children.all(|child| is_auto_matched(child, all));
+    }
+    match object["matching_algorithm"].as_u64() {
+        None | Some(0) => false,
+        Some(6) => true,
+        Some(_) => object["match"].as_str().is_some_and(|m| !m.trim().is_empty()),
+    }
+}
+
+pub async fn patch_document(client: &Client, base_url: &str, id: u32, body: &Value) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let response = client.patch(format!("{}/api/documents/{}/", base_url, id)).json(body).send().await?;
+    if let Err(e) = response.error_for_status_ref() {
+        return Err(format!("{}: {}", e, response.text().await.unwrap_or_default()).into());
+    }
+    Ok(())
 }
 
 pub async fn add_note(client: &Client, base_url: &str, id: u32, note: &str) -> Result<(), Box<dyn StdError + Send + Sync>> {
@@ -675,6 +730,24 @@ mod tests {
         let d = doc(vec![1, 2], serde_json::json!([]));
         let p = default_field_payload(PaperlessDefaultFieldType::Tag, &d, vec![2, 3, 3]).unwrap();
         assert_eq!(Value::Object(p), serde_json::json!({"tags": [1, 2, 3]}));
+    }
+
+    #[test]
+    fn only_rules_that_can_match_count_as_auto_matched() {
+        let auto = |algorithm: u8, pattern: &str| is_auto_matched(&serde_json::json!({"id": 1, "matching_algorithm": algorithm, "match": pattern}), &[]);
+        assert!(auto(4, "Rechnung") && auto(1, "invoice") && auto(6, ""));
+        assert!(!auto(0, "Rechnung") && !auto(1, ""));
+        assert!(!is_auto_matched(&serde_json::json!({"id": 1, "matching_algorithm": 6, "match": "", "is_inbox_tag": true}), &[]));
+    }
+
+    #[test]
+    fn parent_tags_follow_their_children() {
+        let tag = |id: u32, parent: Option<u32>, algorithm: u8| serde_json::json!({"id": id, "parent": parent, "matching_algorithm": algorithm, "match": "x"});
+        let tags = [tag(1, None, 0), tag(2, Some(1), 4), tag(3, None, 4), tag(4, Some(3), 0)];
+        let auto: Vec<bool> = tags.iter().map(|t| is_auto_matched(t, &tags)).collect();
+        assert_eq!(auto, [true, true, false, false], "1 came with 2; removing 3 would remove 4, set by hand");
+        let inbox = serde_json::json!({"id": 1, "parent": null, "matching_algorithm": 0, "match": "", "is_inbox_tag": true});
+        assert!(!is_auto_matched(&inbox, &tags), "an inbox tag stays, whatever its children");
     }
 
     #[test]

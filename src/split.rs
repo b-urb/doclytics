@@ -3,7 +3,7 @@ use serde_json::Value;
 use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
-use crate::paperless::{add_note, edit_pdf, get_document, original_checksum, retry, split_document, update_document_fields, wait_for_task, TaskStatus};
+use crate::paperless::{add_note, auto_matched, edit_pdf, get_document, may_have_been_accepted, original_checksum, patch_document, retry, split_document, update_document_fields, wait_for_task, TaskStatus};
 use crate::{extract_json_object, is_tagged, Document, Field, Mode};
 
 const PAGE_HEAD_CHARS: usize = 1500;
@@ -250,6 +250,78 @@ async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: 
     }
 }
 
+/// What paperless matched from a document's text: for a mixed scan it describes one part at most.
+#[derive(Debug, Default, PartialEq)]
+struct Matched {
+    document_type: Option<u32>,
+    correspondent: Option<u32>,
+    storage_path: Option<u32>,
+    tags: Vec<u32>,
+}
+
+impl Matched {
+    async fn read(client: &Client, base_url: &str, document: &Document) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let one = |endpoint: &'static str, id: Option<u32>| async move {
+            retry(|| auto_matched(client, base_url, endpoint, id.as_slice())).await.map(|ids| ids.first().copied())
+        };
+        Ok(Matched {
+            document_type: one("document_types", document.document_type).await?,
+            correspondent: one("correspondents", document.correspondent).await?,
+            storage_path: one("storage_paths", document.storage_path).await?,
+            tags: retry(|| auto_matched(client, base_url, "tags", &document.tags)).await?,
+        })
+    }
+
+    /// Takes the values off the original. Paperless matches a new document before its workflows run, but only where it carries no value yet:
+    /// parts that inherit none get their own.
+    async fn clear(&self, client: &Client, base_url: &str, id: u32) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if *self == Matched::default() {
+            return Ok(());
+        }
+        slog_scope::info!("Document {}: clearing what paperless matched on the whole scan, so that its parts do not inherit it: {:?}", id, self);
+        self.patch(client, base_url, id, |fresh, value| (fresh == value).then_some(None), |tags| tags.retain(|t| !self.tags.contains(t))).await
+    }
+
+    /// Puts the values back on an original that was not split after all.
+    async fn restore(&self, client: &Client, base_url: &str, id: u32) {
+        if *self == Matched::default() {
+            return;
+        }
+        let restored = self.patch(client, base_url, id, |fresh, value| fresh.is_none().then_some(value), |tags| {
+            let missing: Vec<u32> = self.tags.iter().copied().filter(|t| !tags.contains(t)).collect();
+            tags.extend(missing);
+        }).await;
+        if let Err(e) = restored {
+            slog_scope::error!("Document {}: not split, and putting back {:?} failed: {}", id, self, e);
+        }
+    }
+
+    /// Changes the matched values on a fresh read, so changes made meanwhile are kept. `single` gets the document's value and the matched one, and gives the new one.
+    async fn patch(&self, client: &Client, base_url: &str, id: u32, single: impl Fn(Option<u32>, Option<u32>) -> Option<Option<u32>>, change_tags: impl Fn(&mut Vec<u32>)) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let fresh = retry(|| get_document(client, base_url, id)).await?;
+        let mut body = serde_json::Map::new();
+        for (key, on_document, matched) in [
+            ("document_type", fresh.document_type, self.document_type),
+            ("correspondent", fresh.correspondent, self.correspondent),
+            ("storage_path", fresh.storage_path, self.storage_path),
+        ] {
+            if let Some(value) = matched.and_then(|_| single(on_document, matched)) {
+                body.insert(key.to_string(), serde_json::json!(value));
+            }
+        }
+        let mut tags = fresh.tags.clone();
+        change_tags(&mut tags);
+        if tags != fresh.tags {
+            body.insert("tags".to_string(), serde_json::json!(tags));
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        let body = Value::Object(body);
+        retry(|| patch_document(client, base_url, id, &body)).await
+    }
+}
+
 /// Whether every group is a run of consecutive pages, which is all paperless's `split` takes.
 fn consecutive(groups: &[Vec<u32>]) -> bool {
     groups.iter().all(|g| g.windows(2).all(|w| w[1] == w[0] + 1))
@@ -453,6 +525,18 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         slog_scope::warn!("Document {}: its file or text changed during the split check, not split into pages {}; left for a later run", id, pages);
         return Outcome::Handled;
     }
+    let matched = match Matched::read(client, base_url, &fresh).await {
+        Ok(matched) => matched,
+        Err(e) => {
+            slog_scope::error!("Document {}: cannot read what paperless matched on it, not split into pages {}; left for a later run: {}", id, pages, e);
+            return Outcome::Handled;
+        }
+    };
+    if let Err(e) = matched.clear(client, base_url, id).await {
+        slog_scope::error!("Document {}: clearing what paperless matched on it failed, not split into pages {}; left for a later run: {}", id, pages, e);
+        matched.restore(client, base_url, id).await;
+        return Outcome::Handled;
+    }
     let result = if consecutive(&groups) {
         split_document(client, base_url, id, &pages, config.delete_original).await
     } else {
@@ -462,6 +546,14 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         Ok(answer) => answer,
         Err(e) => {
             slog_scope::error!("Document {}: split into pages {} failed: {}", id, pages, e);
+            if may_have_been_accepted(&e) {
+                slog_scope::error!("Document {}: paperless may still split it, so {:?} stays cleared and it is not split again", id, matched);
+                if let Err(e) = add_note(client, base_url, id, &format!("{}{}", SPLIT_NOTE, pages)).await {
+                    slog_scope::error!("Document {}: leaving its split note failed; a later run may split it again: {}", id, e);
+                }
+                return Outcome::Handled;
+            }
+            matched.restore(client, base_url, id).await;
             return Outcome::Reread(fresh);
         }
     };
@@ -488,13 +580,14 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         }
         TaskStatus::Failed(e) => {
             slog_scope::error!("Document {}: paperless failed to split it into pages {}: {}", id, pages, e);
+            matched.restore(client, base_url, id).await;
             match get_document(client, base_url, id).await {
                 Ok(fresh) => Outcome::Reread(fresh),
                 Err(_) => Outcome::Handled,
             }
         }
         TaskStatus::Running | TaskStatus::Unknown => {
-            slog_scope::warn!("Document {}: split not seen to finish within {}s; the original stays untagged until a later run processes it", id, SPLIT_TASK_TIMEOUT.as_secs());
+            slog_scope::warn!("Document {}: split not seen to finish within {}s; the original stays untagged until a later run processes it, and {:?} stays cleared", id, SPLIT_TASK_TIMEOUT.as_secs(), matched);
             Outcome::Handled
         }
     }
@@ -654,6 +747,12 @@ mod tests {
     /// `read_again` overrides fields of the document when read again after the LLM calls, and its `checksum`; `failing` makes the LLM fail on every page.
     /// Returns the outcome, the bodies of the `bulk_edit` requests and the length of the longest prompt.
     async fn split_scan(scan: &Scan, read_again: Value, failing: bool) -> (Outcome, Vec<Value>, usize) {
+        let (outcome, writes, longest) = split_scan_writes(scan, read_again, failing, 200).await;
+        (outcome, writes.into_iter().filter(|w| w.get("method").is_some()).collect(), longest)
+    }
+
+    /// As `split_scan`, but returns the bodies of the document PATCHes too, in order. Paperless answers `bulk_edit` with `split_status`.
+    async fn split_scan_writes(scan: &Scan, read_again: Value, failing: bool, split_status: u16) -> (Outcome, Vec<Value>, usize) {
         use axum::http::{Method, StatusCode, Uri};
         use std::sync::{Arc, Mutex};
         let length = |letter: usize| scan.iter().filter(|p| p.0 == letter).count();
@@ -671,6 +770,7 @@ mod tests {
         let edits: Arc<Mutex<Vec<Value>>> = Default::default();
         let checksums = Arc::new(Mutex::new(vec![read_again["checksum"].as_str().unwrap_or("a").to_string(), "a".to_string()]));
         let longest: Arc<Mutex<usize>> = Default::default();
+        let patched: Arc<Mutex<serde_json::Map<String, Value>>> = Default::default();
         let (edit_log, prompt_log, answer_document) = (edits.clone(), longest.clone(), {
             let mut document = document.clone();
             document.as_object_mut().unwrap().extend(read_again.as_object().unwrap().clone());
@@ -678,15 +778,30 @@ mod tests {
         });
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: axum::body::Bytes| {
             let (edit_log, prompt_log) = (edit_log.clone(), prompt_log.clone());
-            let checksums = checksums.clone();
+            let (checksums, patched) = (checksums.clone(), patched.clone());
             let (document, scan_pdf) = (answer_document.clone(), scan_pdf.clone());
             async move {
                 let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let answer = match (method.as_str(), uri.path()) {
                     ("GET", "/api/documents/1/download/") => scan_pdf,
                     ("GET", "/api/documents/1/metadata/") => serde_json::json!({"original_checksum": checksums.lock().unwrap().pop()}).to_string().into_bytes(),
+                    ("PATCH", "/api/documents/1/") => {
+                        patched.lock().unwrap().extend(body.as_object().unwrap().clone());
+                        edit_log.lock().unwrap().push(body);
+                        b"{}".to_vec()
+                    }
+                    ("GET", "/api/document_types/" | "/api/correspondents/" | "/api/tags/" | "/api/storage_paths/") => {
+                        br#"{"results": [{"id": 5, "matching_algorithm": 4, "match": "Receipt"}, {"id": 6, "matching_algorithm": 6, "match": ""}, {"id": 7, "matching_algorithm": 0, "match": ""}]}"#.to_vec()
+                    }
+                    ("POST", "/api/documents/1/notes/") => {
+                        edit_log.lock().unwrap().push(body);
+                        b"[]".to_vec()
+                    }
                     ("POST", "/api/documents/bulk_edit/") => {
                         edit_log.lock().unwrap().push(body);
+                        if split_status != 200 {
+                            return (StatusCode::from_u16(split_status).unwrap(), Vec::new());
+                        }
                         br#"{"result": "OK"}"#.to_vec()
                     }
                     ("POST", "/v1/chat/completions") if failing => return (StatusCode::TOO_MANY_REQUESTS, Vec::new()),
@@ -696,7 +811,11 @@ mod tests {
                         *longest = prompt.chars().count().max(*longest);
                         serde_json::json!({"choices": [{"message": {"content": stub_llm(prompt)}}]}).to_string().into_bytes()
                     }
-                    _ => document.into_bytes(),
+                    _ => {
+                        let mut document: Value = serde_json::from_str(&document).unwrap();
+                        document.as_object_mut().unwrap().extend(patched.lock().unwrap().clone());
+                        document.to_string().into_bytes()
+                    }
                 };
                 (StatusCode::OK, answer)
             }
@@ -754,6 +873,25 @@ mod tests {
         let body = &edits[0];
         assert_eq!(body["method"], "split");
         assert_eq!(body["parameters"]["pages"], "1-2,3,4-8,9-18,19-21,22,23-30,31-36,37-40");
+    }
+
+    #[tokio::test]
+    async fn parts_do_not_inherit_what_paperless_matched_on_the_scan() {
+        let scan = letter_pages(&[2, 1]);
+        let typed = serde_json::json!({"document_type": 5, "correspondent": 7, "tags": [6, 7]});
+        let (_, writes, _) = split_scan_writes(&scan, typed.clone(), false, 200).await;
+        assert_eq!(writes[0], serde_json::json!({"document_type": null, "tags": [7]}), "cleared before the split, values set by hand kept");
+        assert_eq!(writes[1]["method"], "split");
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[3].as_object().unwrap().keys().collect::<Vec<_>>(), ["custom_fields"], "only marked tagged after the split");
+
+        let (outcome, writes, _) = split_scan_writes(&scan, typed.clone(), false, 403).await;
+        assert!(matches!(outcome, Outcome::Reread(_)));
+        assert_eq!(writes[2..], [serde_json::json!({"document_type": 5, "tags": [7, 6]})], "put back when paperless refuses the split");
+
+        let (outcome, writes, _) = split_scan_writes(&scan, typed, false, 504).await;
+        assert!(matches!(outcome, Outcome::Handled));
+        assert_eq!(writes[2..], [serde_json::json!({"note": "doclytics: split into pages 1-2,3"})], "stays cleared, and the note keeps a later run from splitting it twice");
     }
 
     #[test]
