@@ -4,6 +4,7 @@ use crate::blank_pages::read_pages;
 use crate::config::{action, Action};
 use crate::llm_api::{generate_response, LlmClient};
 use crate::paperless::{add_note, get_document, split_document, update_document_fields, wait_for_task, TaskStatus};
+use crate::prompt::{head, page_room};
 use crate::{extract_json_object, Document, Field, Mode};
 
 const MAX_PAGES: usize = 30;
@@ -48,7 +49,7 @@ impl Config {
     }
 }
 
-pub fn prompt(texts: &[String]) -> String {
+pub fn prompt(texts: &[String], context: Option<usize>) -> Result<String, String> {
     let mut prompt = format!(
         "The following text was read from one scanned PDF with {} pages. It may hold several separate documents \
         (letters, invoices, contracts, ...) that were scanned together. Decide which pages belong to which document. \
@@ -59,11 +60,18 @@ pub fn prompt(texts: &[String]) -> String {
         No other text.\n",
         texts.len(), texts.len()
     );
+    let headers: String = (1..=texts.len()).map(|n| page_header(n) + "\n").collect();
+    let room = page_room(&(prompt.clone() + &headers), texts.len(), context)?;
     for (i, text) in texts.iter().enumerate() {
-        let excerpt: String = text.chars().take(PAGE_EXCERPT_CHARS).collect();
-        prompt.push_str(&format!("\n=== Page {} ===\n{}\n", i + 1, excerpt.trim()));
+        let excerpt: String = text.trim_start().chars().take(PAGE_EXCERPT_CHARS).collect();
+        let excerpt = room.map_or(excerpt.as_str(), |room| head(&excerpt, room));
+        prompt.push_str(&format!("{}{}\n", page_header(i + 1), excerpt.trim()));
     }
-    prompt
+    Ok(prompt)
+}
+
+fn page_header(page: usize) -> String {
+    format!("\n=== Page {} ===\n", page)
 }
 
 pub fn page_groups(answer: &str, page_count: usize) -> Result<Vec<Vec<u32>>, String> {
@@ -143,7 +151,14 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         return Outcome::Unchanged;
     }
     let Some(texts) = read_pages(client, base_url, document, "split check").await else { return Outcome::Unchanged };
-    let answer = match generate_response(llm, &model.to_string(), prompt(&texts)).await {
+    let prompt = match prompt(&texts, llm.context_tokens(model).await) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            slog_scope::warn!("Document {}: split check skipped: {}", id, e);
+            return Outcome::Unchanged;
+        }
+    };
+    let answer = match generate_response(llm, model, prompt).await {
         Ok(answer) => answer,
         Err(e) => {
             slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
@@ -249,7 +264,10 @@ mod tests {
         ]);
         let texts = page_texts(&scan).unwrap();
         assert_eq!(texts.len(), 3);
-        let prompt = prompt(&texts);
+        let long = vec!["Rechnung 2026-114 ".repeat(200); 30];
+        let fitted = super::prompt(&long, Some(4096)).unwrap();
+        assert!(crate::prompt::tokens(&fitted) <= crate::prompt::budget(4096) && fitted.contains("=== Page 30 ===\nRechnung"));
+        let prompt = prompt(&texts, None).unwrap();
         assert!(prompt.contains("=== Page 1 ===\nStadtwerke Musterstadt") && prompt.contains("=== Page 3 ===\nDr. Weber"), "{}", prompt);
         let groups = page_groups("Here you go:\n```json\n[[1, 2], [3]]\n```", texts.len()).unwrap();
         assert_eq!(ranges(&groups), "1-2,3");

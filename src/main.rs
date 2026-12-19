@@ -8,6 +8,8 @@ mod server;
 mod config;
 mod blank_pages;
 mod split;
+mod prompt;
+mod backoff;
 mod status;
 mod web;
 
@@ -19,7 +21,7 @@ use std::result::Result;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value};
-use crate::llm_api::{ensure_model_available, generate_response, LlmClient, LlmConfig};
+use crate::llm_api::{ensure_model_available, LlmClient, LlmConfig};
 use crate::paperless::{get_document, get_document_ids, get_default_fields, query_custom_fields, update_document_fields, PaperlessDefaultFieldType};
 use substring::Substring;
 use crate::paperless_defaultfields::extract_default_fields;
@@ -160,6 +162,10 @@ async fn process_document(client: &Client, llm: &LlmClient, model: &str, base_ur
         slog_scope::info!("Document {} is already tagged, skipping", id);
         return Ok(());
     }
+    if let Some(failure) = backoff::waiting(&document) {
+        slog_scope::info!("Document {} failed {}x, skipped until {} (delete its note to try it now): {}", id, failure.attempts, failure.retry_from, failure.reason);
+        return Ok(());
+    }
     process_documents_batch(&vec![document], llm, model, &prompt_base, client, fields, base_url, mode).await
 }
 
@@ -224,7 +230,16 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
         slog_scope::info!("Generate Response with LLM {}", model);
         slog_scope::debug!("with Prompt: {}", prompt_base);
 
-        generate_response_and_extract_data(llm, &model, &prompt_base, client, &fields, base_url, mode, &document).await;
+        match generate_response_and_extract_data(llm, &model, &prompt_base, client, &fields, base_url, mode, &document).await {
+            Ok(()) => backoff::clear(client, base_url, document).await,
+            Err(document_fault) => {
+                if let Some(reason) = document_fault {
+                    backoff::failed(client, base_url, document, &reason).await;
+                }
+                status::document_done(errors_before);
+                continue;
+            }
+        }
         for (field_mode, field_type) in [
             (tag_mode, PaperlessDefaultFieldType::Tag),
             (doctype_mode, PaperlessDefaultFieldType::DocumentType),
@@ -247,34 +262,23 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
     })
 }
 
-async fn generate_response_and_extract_data(llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode, document: &Document) {
-    let prompt = format!("{} {}", prompt_base, document.content);
-
-    match generate_response(llm, &model.to_string(), prompt).await {
-        Ok(res) => {
-            // Log the response from the generate_response call
-            slog_scope::debug!("LLM Response: {}", res);
-
-            match extract_json_object(&res) {
-                Ok(json_str) => {
-                    // Log successful JSON extraction
-                    slog_scope::debug!("Extracted JSON Object: {}", json_str);
-
-                    match serde_json::from_str(&json_str) {
-                        Ok(json) => update_document_fields(client, document, &fields, &json, base_url, mode).await.unwrap_or_default(), //TODO: Fix unwrap
-                        Err(e) => {
-                            slog_scope::error!("Error parsing llm response json {}", e.to_string());
-                            slog_scope::debug!("JSON String was: {}", &json_str);
-                        }
-                    }
-                }
-                Err(e) => slog_scope::error!("{}", e),
-            }
-        }
+/// Fails with a reason when the document is at fault, and with None when every document would fail (an outage, the configuration), which is no reason to put this one off.
+async fn generate_response_and_extract_data(llm: &LlmClient, model: &str, prompt_base: &String, client: &Client, fields: &Vec<Field>, base_url: &str, mode: Mode, document: &Document) -> Result<(), Option<String>> {
+    let res = match prompt::ask_about(llm, model, &format!("{} ", prompt_base), &document.content, document.page_count).await {
+        Ok(res) => res,
         Err(e) => {
             slog_scope::error!("Error generating llm response: {}", e);
+            return Err(llm.blames_document(model, &e).await.then(|| e.to_string()));
         }
-    }
+    };
+    slog_scope::debug!("LLM Response: {}", res);
+    let json_str = extract_json_object(&res).map_err(Some)?;
+    slog_scope::debug!("Extracted JSON Object: {}", json_str);
+    let json = serde_json::from_str(&json_str).map_err(|e| Some(format!("Error parsing llm response json {}", e)))?;
+    update_document_fields(client, document, fields, &json, base_url, mode).await.map_err(|e| {
+        let rejected = e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::BAD_REQUEST);
+        rejected.then(|| "paperless rejected the metadata (400)".to_string())
+    })
 }
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -415,6 +419,125 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert!(requests.iter().all(|r| r.starts_with("GET /api/custom_fields/") || r.starts_with("GET /api/documents/?")), "no document read or changed: {:?}", requests);
         assert_eq!(requests.iter().filter(|r| r.contains("page=2")).count(), 3, "the list is read again before the run fails");
+    }
+
+    /// Paperless with one 60-page document, and Ollama with a context it enforces at four characters per token.
+    struct Fake {
+        context: usize,
+        broken: bool,
+        content: String,
+        tagged: bool,
+        notes: Vec<Value>,
+        prompts: Vec<String>,
+    }
+
+    async fn run_fake(fake: Fake) -> (String, std::sync::Arc<std::sync::Mutex<Fake>>) {
+        use axum::http::{Method, StatusCode, Uri};
+        let fake = std::sync::Arc::new(std::sync::Mutex::new(fake));
+        let state = fake.clone();
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let state = state.clone();
+            async move {
+                let mut fake = state.lock().unwrap();
+                let sent: Value = serde_json::from_str(&body).unwrap_or_default();
+                let ok = |v: Value| (StatusCode::OK, v.to_string());
+                match (method.as_str(), uri.path()) {
+                    (_, "/api/custom_fields/") => ok(serde_json::json!({"count": 1, "results": [{"id": 1, "name": "tagged", "data_type": "boolean"}]})),
+                    (_, "/api/documents/") => ok(serde_json::json!({"count": 1, "next": null, "results": [{"id": 7}]})),
+                    ("GET", "/api/documents/7/") => ok(serde_json::json!({
+                        "id": 7, "title": "t", "content": fake.content, "created": "", "modified": "", "added": "", "page_count": 60,
+                        "notes": fake.notes, "tags": [], "user_can_change": true, "custom_fields": [{"field": 1, "value": fake.tagged}]
+                    })),
+                    ("PATCH", "/api/documents/7/") => {
+                        fake.tagged = true;
+                        ok(serde_json::json!({}))
+                    }
+                    ("POST", "/api/documents/7/notes/") => {
+                        let id = fake.prompts.len();
+                        fake.notes.push(serde_json::json!({"id": id, "note": sent["note"]}));
+                        ok(serde_json::json!([]))
+                    }
+                    ("DELETE", "/api/documents/7/notes/") => {
+                        let id = uri.query().unwrap().strip_prefix("id=").unwrap().to_string();
+                        fake.notes.retain(|n| n["id"].to_string() != id);
+                        ok(serde_json::json!([]))
+                    }
+                    (_, "/api/generate") => ok(serde_json::json!({})),
+                    (_, "/api/ps") => ok(serde_json::json!({"models": [{"name": "llama2:13b", "context_length": fake.context}]})),
+                    (_, "/v1/chat/completions") => {
+                        let prompt = sent["messages"][0]["content"].as_str().unwrap().to_string();
+                        let refused = prompt.len() / 4 > fake.context || prompt.contains("POISON");
+                        fake.prompts.push(prompt);
+                        if fake.broken {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "no GPU".to_string());
+                        }
+                        if refused {
+                            return (StatusCode::BAD_REQUEST, "exceeds the available context size".to_string());
+                        }
+                        ok(serde_json::json!({"choices": [{"message": {"content": "{\"title\": \"x\"}"}}]}))
+                    }
+                    _ => (StatusCode::NOT_FOUND, String::new()),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        run_again(&base_url).await;
+        (base_url, fake)
+    }
+
+    async fn run_again(base_url: &str) {
+        let llm = LlmClient::new(&LlmConfig::from_vars(|k| (k == "LLM_BASE_URL").then(|| format!("{}/v1", base_url))).unwrap());
+        process_documents(&Client::new(), &llm, "llama2:13b", base_url, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sixty_pages_get_metadata_in_a_small_and_a_large_context() {
+        for context in [4096, 32768] {
+            let content = format!("FIRST {} LAST", "Seite mit Text und Zahlen 12,50 ".repeat(6000));
+            let (_, fake) = run_fake(Fake { context, broken: false, content, tagged: false, notes: vec![], prompts: vec![] }).await;
+            let fake = fake.lock().unwrap();
+            assert!(fake.tagged && fake.notes.is_empty());
+            assert!(fake.prompts[0].contains("FIRST Seite") && fake.prompts[0].ends_with("LAST"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_document_waits_for_its_retry_date() {
+        let (base_url, fake) = run_fake(Fake { context: 4096, broken: false, content: "POISON ".repeat(50), tagged: false, notes: vec![], prompts: vec![] }).await;
+        let after_first = {
+            let fake = fake.lock().unwrap();
+            assert!(!fake.tagged);
+            assert_eq!(fake.notes.len(), 1);
+            assert!(fake.notes[0]["note"].as_str().unwrap().starts_with("doclytics: failed 1x, next try from "), "{:?}", fake.notes);
+            fake.prompts.len()
+        };
+        run_again(&base_url).await;
+        {
+            let mut fake = fake.lock().unwrap();
+            assert_eq!(fake.prompts.len(), after_first, "the next run must not ask the LLM again");
+            fake.notes[0]["note"] = "doclytics: failed 1x, next try from 2020-01-01: old".into();
+        }
+        run_again(&base_url).await;
+        {
+            let mut fake = fake.lock().unwrap();
+            assert_eq!(fake.notes.len(), 1, "the old note is replaced");
+            assert!(fake.notes[0]["note"].as_str().unwrap().starts_with("doclytics: failed 2x"));
+            fake.notes[0]["note"] = "doclytics: failed 2x, next try from 2020-01-01: old".into();
+            fake.content = "fine now".into();
+        }
+        run_again(&base_url).await;
+        let fake = fake.lock().unwrap();
+        assert!(fake.tagged && fake.notes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn outage_puts_no_document_off() {
+        let (_, fake) = run_fake(Fake { context: 4096, broken: true, content: "text".into(), tagged: false, notes: vec![], prompts: vec![] }).await;
+        let fake = fake.lock().unwrap();
+        assert!(!fake.tagged && fake.notes.is_empty());
+        assert_eq!(fake.prompts.len(), 2, "the document and the check that the backend works");
     }
 
     #[test]

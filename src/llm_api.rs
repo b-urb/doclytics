@@ -8,6 +8,7 @@ pub struct LlmClient {
     url: String,
     zdr: bool,
     reasoning_effort: Option<String>,
+    context_tokens: Option<usize>,
 }
 
 pub struct LlmConfig {
@@ -16,7 +17,39 @@ pub struct LlmConfig {
     pub model: String,
     pub zdr: bool,
     pub reasoning_effort: Option<String>,
+    pub context_tokens: Option<usize>,
 }
+
+#[derive(Debug)]
+pub struct LlmError {
+    message: String,
+    status: Option<u16>,
+    setup: bool,
+}
+
+impl LlmError {
+    fn new(message: impl ToString, status: Option<u16>) -> Self {
+        LlmError { message: message.to_string(), status, setup: false }
+    }
+
+    /// A problem with the configuration that every document would meet.
+    pub fn setup(message: String) -> Self {
+        LlmError { message, status: None, setup: true }
+    }
+
+    /// The backend refused this request, as it does with a prompt longer than the context.
+    pub fn refused(&self) -> bool {
+        matches!(self.status, Some(400 | 413))
+    }
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LlmError {}
 
 impl LlmConfig {
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -34,12 +67,17 @@ impl LlmConfig {
                 _ => return Err(format!("DOCLYTICS_ZDR must be true or false, got {:?}", v)),
             },
         };
+        let context_tokens = match var("LLM_CONTEXT_TOKENS").filter(|v| !v.trim().is_empty()) {
+            None => None,
+            Some(v) => Some(v.trim().parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("LLM_CONTEXT_TOKENS must be a whole number above 0, got {:?}", v))?),
+        };
         Ok(LlmConfig {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: var("LLM_API_KEY").map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
             model: var("LLM_MODEL").filter(|m| !m.is_empty()).or_else(|| var("OLLAMA_MODEL")).filter(|m| !m.is_empty()).unwrap_or_else(|| "llama2:13b".to_string()),
             zdr,
             reasoning_effort: var("LLM_REASONING_EFFORT").map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()),
+            context_tokens,
         })
     }
 }
@@ -56,7 +94,31 @@ impl LlmClient {
             url: format!("{}/chat/completions", config.base_url),
             zdr: config.zdr,
             reasoning_effort: config.reasoning_effort.clone(),
+            context_tokens: config.context_tokens,
         }
+    }
+
+    /// `LLM_CONTEXT_TOKENS`, else the context Ollama runs the model with. None for other backends: their prompts are sent whole.
+    pub async fn context_tokens(&self, model: &str) -> Option<usize> {
+        if self.context_tokens.is_some() {
+            return self.context_tokens;
+        }
+        let root = self.base_url.strip_suffix("/v1")?;
+        // A request without a prompt loads the model with the server's default context, as the chat requests do. `/api/show` only knows the model's maximum.
+        let load = self.http.post(format!("{}/api/generate", root)).json(&json!({"model": model}));
+        load.send().await.ok()?.error_for_status().ok()?;
+        let loaded: Value = self.http.get(format!("{}/api/ps", root)).send().await.ok()?.json().await.ok()?;
+        loaded_context(&loaded, model)
+    }
+
+    /// Whether the backend answers a tiny request. If not, a failed document is not the document's fault.
+    pub async fn works(&self, model: &str) -> bool {
+        generate_response(self, model, "Answer with the word OK.".to_string()).await.is_ok()
+    }
+
+    /// Whether the document caused the error, not the configuration or an outage.
+    pub async fn blames_document(&self, model: &str, error: &LlmError) -> bool {
+        !error.setup && self.works(model).await
     }
 }
 
@@ -85,12 +147,20 @@ pub fn response_content(body: &Value) -> Result<String, String> {
     content.map(str::to_string).ok_or_else(|| format!("LLM response has no message content: {}", body))
 }
 
+fn bare(id: &str) -> &str {
+    id.trim_end_matches(":latest")
+}
+
+fn loaded_context(body: &Value, model: &str) -> Option<usize> {
+    let loaded = body["models"].as_array()?.iter().find(|m| m["name"].as_str().map(bare) == Some(bare(model)))?;
+    loaded["context_length"].as_u64().filter(|&n| n > 0).map(|n| n as usize)
+}
+
 pub fn check_model(body: &Value, model: &str) -> Result<(), String> {
     let Some(list) = body["data"].as_array() else {
         return Err(format!("LLM backend returned no model list: {}", body));
     };
     let ids: Vec<&str> = list.iter().filter_map(|m| m["id"].as_str()).collect();
-    let bare = |id: &str| id.trim_end_matches(":latest").to_string();
     if ids.iter().any(|id| bare(id) == bare(model)) {
         return Ok(());
     }
@@ -110,18 +180,16 @@ pub async fn ensure_model_available(llm: &LlmClient, model: &str) -> Result<(), 
     check_model(&body, model)
 }
 
-pub async fn generate_response(
-    llm: &LlmClient,
-    model: &String,
-    prompt: String,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let res = llm.http.post(&llm.url).json(&request_body(model, &prompt, llm.zdr, llm.reasoning_effort.as_deref())).send().await?;
+pub async fn generate_response(llm: &LlmClient, model: &str, prompt: String) -> Result<String, LlmError> {
+    let res = llm.http.post(&llm.url).json(&request_body(model, &prompt, llm.zdr, llm.reasoning_effort.as_deref())).send().await
+        .map_err(|e| LlmError::new(e, None))?;
     let status = res.status();
-    let text = res.text().await?;
+    let text = res.text().await.map_err(|e| LlmError::new(e, None))?;
     if !status.is_success() {
-        return Err(format!("LLM request failed with {}: {}", status, text).into());
+        return Err(LlmError::new(format!("LLM request failed with {}: {}", status, text), Some(status.as_u16())));
     }
-    let content = response_content(&serde_json::from_str(&text)?)?;
+    let body = serde_json::from_str(&text).map_err(|e| LlmError::new(e, None))?;
+    let content = response_content(&body).map_err(|e| LlmError::new(e, None))?;
     slog_scope::debug!("Response from LLM:\n {}", content);
     Ok(content)
 }
@@ -170,6 +238,18 @@ mod tests {
         assert_eq!(request_body("m", "p", false, Some("none"))["reasoning_effort"], "none");
         assert_eq!(config(&[("LLM_REASONING_EFFORT", " None ")]).unwrap().reasoning_effort.as_deref(), Some("none"));
         assert!(config(&[("LLM_REASONING_EFFORT", "")]).unwrap().reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn context_comes_from_the_setting_or_the_loaded_model() {
+        assert_eq!(config(&[("LLM_CONTEXT_TOKENS", " 4096 ")]).unwrap().context_tokens, Some(4096));
+        assert_eq!(config(&[("LLM_CONTEXT_TOKENS", "")]).unwrap().context_tokens, None);
+        assert!(config(&[("LLM_CONTEXT_TOKENS", "0")]).is_err() && config(&[("LLM_CONTEXT_TOKENS", "32k")]).is_err());
+        let body = json!({"models": [{"name": "other:7b", "context_length": 1}, {"name": "m:latest", "context_length": 32768}]});
+        assert_eq!(loaded_context(&body, "m"), Some(32768));
+        assert_eq!(loaded_context(&body, "x"), None);
+        assert_eq!(loaded_context(&json!({"models": [{"name": "m"}]}), "m"), None);
+        assert_eq!(loaded_context(&json!({"error": "not found"}), "m"), None);
     }
 
     #[test]

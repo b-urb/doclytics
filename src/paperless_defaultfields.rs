@@ -1,7 +1,7 @@
 use reqwest::Client;
 use serde::de::StdError;
 use crate::{extract_json_object, Document, Field, Mode};
-use crate::llm_api::{generate_response, LlmClient};
+use crate::llm_api::LlmClient;
 use crate::paperless::{update_document_default_fields, update_document_fields, DefaultField, PaperlessDefaultFieldType};
 
  const ANSWER_INSTRUCTION: &'static str = "The result should be a only a non-nested one dimensional json array of correctly quoted strings and nothing else. The answer should start and end with the square bracket. The document is: ";
@@ -11,8 +11,7 @@ pub async fn extract_default_fields(llm: &LlmClient, model: &str, prompt_base: &
         PaperlessDefaultFieldType::Tag => format!("Determine the type of this document from the following available document types: {:?}, if none of these fit the document, create a new one. ", fields),
         PaperlessDefaultFieldType::DocumentType => format!("Determine the type of this document from the following available document types: {:?}, if none of these fit the document, create a new one. ", fields),
     };
-    let prompt_with_document = prompt + &*ANSWER_INSTRUCTION + &*document.content;
-    match generate_response(llm, &model.to_string(), prompt_with_document).await {
+    match crate::prompt::ask_about(llm, model, &(prompt + ANSWER_INSTRUCTION), &document.content, document.page_count).await {
         Ok(res) => {
             // Log the response from the generate_response call
             slog_scope::debug!("LLM Response: {}", res);
