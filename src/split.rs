@@ -140,6 +140,25 @@ fn page_text(text: &str) -> String {
     format!("text: {}", clamp(text, PAGE_LINE_CHARS))
 }
 
+// Each wording groups the other kind of scan worse (gemma4:12b-it-qat on real scans, 2026-12-19).
+const PAGES_IN_ORDER: &str = "Only if printed page numbers, sender and reference show that the scan is out of order, \
+    put pages that are apart into one document, in their reading order.";
+const PAGES_APART: &str = "Pages that are apart are one document only if their printed page numbers \
+    and sender show it: page 1/2 of a letter, then a page from someone else, then page 2/2 make two documents, not one. \
+    List the pages of a document in the order of the scan.";
+
+/// Whether a page printed 1/2 is followed by another page while its 2/2 is elsewhere, behind a page that is no 1/2.
+fn out_of_order(fingerprints: &[Fingerprint]) -> bool {
+    let continues = |a: &Fingerprint, b: &Fingerprint| match (a.printed, b.printed) {
+        (Some(a), Some(b)) => a.total.is_some() && a.total == b.total && b.page == a.page + 1,
+        _ => false,
+    };
+    fingerprints.iter().enumerate().any(|(i, page)| {
+        fingerprints.get(i + 1).is_none_or(|next| !continues(page, next))
+            && fingerprints.iter().enumerate().any(|(j, other)| continues(page, other) && (j == 0 || !continues(&fingerprints[j - 1], other)))
+    })
+}
+
 /// Stage 2: asks for the groups. Its size depends on the number of pages only and stays within GROUP_PROMPT_CHARS.
 pub fn group_prompt(fingerprints: &[Fingerprint]) -> String {
     let pages = fingerprints.len();
@@ -149,12 +168,11 @@ pub fn group_prompt(fingerprints: &[Fingerprint]) -> String {
         sender, reference, subject, date, recipient). Decide which pages belong to which document. \
         A cover letter belongs with the pages it encloses or refers to (an invoice, a certificate, terms), \
         and an attachment stays with the letter it belongs to. A page that shows little, or a blank page, belongs with the page before it. \
-        The pages of a document normally follow each other. Only if printed page numbers, sender and reference show that the scan is out of order, \
-        put pages that are apart into one document, in their reading order. \
+        The pages of a document normally follow each other. {} \
         Answer only with a JSON array of arrays of scan page numbers, one inner array per document, \
         covering every page exactly once, for example [[1,2],[3]]. If all pages belong to one document, answer [[1,...,{}]]. \
         No other text.\n\n",
-        pages, pages
+        pages, if out_of_order(fingerprints) { PAGES_APART } else { PAGES_IN_ORDER }, pages
     );
     for (i, fingerprint) in fingerprints.iter().enumerate() {
         prompt.push_str(&clamp(&format!("{}: {}", i + 1, fingerprint.line), line_chars(pages)));
@@ -244,6 +262,22 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 
+/// Puts neighbouring pages of a group in their printed order, which the LLM often leaves as scanned: `3/5, 5/5, 4/5` becomes `3/5, 4/5, 5/5`.
+/// Only pages of one total whose numbers have no gap and no repeat are moved.
+fn sort_by_printed(groups: &mut [Vec<u32>], fingerprints: &[Fingerprint]) {
+    let printed = |page: u32| fingerprints.get(page as usize - 1).and_then(|f| f.printed);
+    let total = |page: u32| printed(page).and_then(|p| p.total);
+    for group in groups {
+        for run in group.chunk_by_mut(|&a, &b| total(a).is_some() && total(a) == total(b)) {
+            let mut sorted = run.to_vec();
+            sorted.sort_by_key(|&page| printed(page).map(|p| p.page));
+            if sorted.windows(2).all(|w| printed(w[1]).map(|p| p.page) == printed(w[0]).map(|p| p.page + 1)) {
+                run.copy_from_slice(&sorted);
+            }
+        }
+    }
+}
+
 /// Whether printed page numbers confirm every place where a group skips or turns back:
 /// the page there carries the number after the group's last printed one, and no other total than this numbering showed so far.
 fn order_is_printed(groups: &[Vec<u32>], fingerprints: &[Fingerprint]) -> bool {
@@ -308,24 +342,27 @@ async fn find_groups(llm: &LlmClient, model: &str, id: u32, texts: &[String]) ->
     };
     let prompt = group_prompt(&fingerprints);
     slog_scope::debug!("Document {}: split prompt: {}", id, prompt);
-    let answer = match generate_response(llm, &model.to_string(), prompt).await {
-        Ok(answer) => answer,
-        Err(e) => {
-            slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
-            return None;
+    // The answer differs from call to call: an invalid one is asked for once more.
+    for attempt in 0..2 {
+        let answer = match generate_response(llm, &model.to_string(), prompt.clone()).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                slog_scope::error!("Document {}: split check failed, LLM error: {}", id, e);
+                return None;
+            }
+        };
+        let groups = page_groups(&answer, texts.len()).and_then(|mut groups| {
+            sort_by_printed(&mut groups, &fingerprints);
+            if order_is_printed(&groups, &fingerprints) { Ok(groups) } else { Err(format!("groups {} reorder pages without printed page numbers that show it", ranges(&groups))) }
+        });
+        match groups {
+            Ok(groups) => return Some(groups),
+            Err(e) if attempt == 0 => slog_scope::info!("Document {}: invalid split answer from LLM, asking again: {}", id, e),
+            Err(e) => slog_scope::warn!("Document {}: invalid split answer from LLM, nothing changed: {}", id, e),
         }
-    };
-    let groups = page_groups(&answer, texts.len()).and_then(|groups| {
-        if order_is_printed(&groups, &fingerprints) { Ok(groups) } else { Err(format!("groups {} reorder pages without printed page numbers that show it", ranges(&groups))) }
-    });
-    match groups {
-        Ok(groups) => Some(groups),
-        Err(e) => {
-            slog_scope::warn!("Document {}: invalid split answer from LLM, nothing changed: {}", id, e);
-            slog_scope::debug!("Split answer was: {}", answer);
-            None
-        }
+        slog_scope::debug!("Split answer was: {}", answer);
     }
+    None
 }
 
 pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient, model: &str, fields: &Vec<Field>, document: &Document, config: Config) -> Outcome {
@@ -738,5 +775,30 @@ mod tests {
         assert!(matches!(outcome, Outcome::Handled) && edits.len() == 1, "a new title does not stop the split");
         let (outcome, edits, _) = split_scan(&scan, serde_json::json!({"content": "later"}), true).await;
         assert!(matches!(outcome, Outcome::Reread(fresh) if fresh.content == "later") && edits.is_empty());
+    }
+
+    #[test]
+    fn printed_numbers_put_grouped_pages_in_order() {
+        let pages = |numbers: &[&str]| -> Vec<Fingerprint> {
+            numbers.iter().map(|n| Fingerprint { line: String::new(), printed: printed(n) }).collect()
+        };
+        let sorted = |numbers: &[&str], mut groups: Vec<Vec<u32>>| {
+            sort_by_printed(&mut groups, &pages(numbers));
+            ranges(&groups)
+        };
+        assert_eq!(sorted(&["", "2/5", "3/5", "5/5", "4/5"], vec![vec![1, 2, 3, 4, 5]]), "1-3+5+4");
+        assert_eq!(sorted(&["3/3", "2/3", "1/3", "1/1"], vec![vec![1, 2, 3], vec![4]]), "3+2+1,4");
+        assert_eq!(sorted(&["2/2", "", "1/2"], vec![vec![1, 3], vec![2]]), "3+1,2");
+        assert_eq!(sorted(&["1/2", "2/2", "1/2", "2/2"], vec![vec![1, 2, 3, 4]]), "1-4", "repeated numbers are two numberings");
+        assert_eq!(sorted(&["1/5", "5/5", "3/5"], vec![vec![1, 2, 3]]), "1-3", "a gap: numbers are misread or pages missing");
+        assert_eq!(sorted(&["2", "1"], vec![vec![1, 2]]), "1-2", "no totals");
+
+        for (numbers, apart) in [
+            (vec!["1/2", "", "2/2"], true), (vec!["2/2", "1/2"], true), (vec!["3/5", "5/5", "4/5"], true),
+            (vec!["1/2", "2/2", "1/2", "2/2"], false), (vec!["1/2", "", "1/2", "2/2"], false), (vec!["1/3", "", "1/2"], false), (vec!["1", "", "2"], false),
+        ] {
+            assert_eq!(out_of_order(&pages(&numbers)), apart, "{:?}", numbers);
+            assert_eq!(group_prompt(&pages(&numbers)).contains(PAGES_APART), apart);
+        }
     }
 }
