@@ -99,6 +99,13 @@ pub async fn get_document(
     Ok(response.error_for_status()?.json().await?)
 }
 
+/// Changes with the document's file, also before paperless has read the new file's text.
+pub async fn original_checksum(client: &Client, base_url: &str, id: u32) -> Result<String, Box<dyn StdError + Send + Sync>> {
+    let response = client.get(format!("{}/api/documents/{}/metadata/", base_url, id)).send().await?;
+    let metadata: Value = response.error_for_status()?.json().await?;
+    Ok(metadata["original_checksum"].as_str().ok_or("no original_checksum in the metadata")?.to_string())
+}
+
 pub async fn download_archive(client: &Client, base_url: &str, id: u32) -> Result<Vec<u8>, Box<dyn StdError + Send + Sync>> {
     let response = client.get(format!("{}/api/documents/{}/download/", base_url, id)).send().await?;
     Ok(response.error_for_status()?.bytes().await?.to_vec())
