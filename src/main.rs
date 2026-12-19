@@ -214,6 +214,10 @@ async fn process_documents_batch(documents: &Vec<Document>, llm: &LlmClient, mod
         let document = match split::split_if_multiple(client, base_url, llm, model, fields, document, split_config).await {
             split::Outcome::Handled => continue,
             split::Outcome::Unchanged => document,
+            split::Outcome::Reread(fresh) if is_tagged(&fresh, fields) => {
+                slog_scope::info!("Document {} was tagged during the split check, skipping", fresh.id);
+                continue;
+            }
             split::Outcome::Reread(fresh) => {
                 reread = fresh;
                 &reread

@@ -95,7 +95,19 @@ fn line_chars(pages: usize) -> usize {
 #[derive(Debug, PartialEq)]
 pub struct Fingerprint {
     line: String,
-    printed: Option<u32>,
+    printed: Option<Printed>,
+}
+
+/// The page number printed on a page, with the total if it shows one: `2/3`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Printed {
+    page: u32,
+    total: Option<u32>,
+}
+
+fn printed(text: &str) -> Option<Printed> {
+    let mut numbers = text.split(|c: char| !c.is_ascii_digit()).filter_map(number);
+    Some(Printed { page: numbers.next()?, total: numbers.next() })
 }
 
 /// Reads stage 1's answer. None when it is no JSON object.
@@ -109,7 +121,7 @@ pub fn fingerprint(answer: &str, text: &str, pages: usize) -> Option<Fingerprint
     };
     let flag = |key: &str| fields.get(key).is_some_and(|v| v == &Value::Bool(true) || v.as_str().is_some_and(|v| v.eq_ignore_ascii_case("true")));
     let page = value("page");
-    let printed = page.as_deref().and_then(|p| p.split(|c: char| !c.is_ascii_digit()).find_map(number));
+    let printed = page.as_deref().and_then(printed);
     let mut parts: Vec<String> = Vec::new();
     parts.extend(page.map(|v| format!("page {}", v)));
     parts.extend(flag("opening").then(|| "starts".to_string()));
@@ -186,12 +198,16 @@ pub fn split_original(document: &Document) -> Option<u32> {
     (original < document.id && first <= last && document.page_count.map_or(true, |n| n as u32 <= last - first + 1)).then_some(original)
 }
 
+fn is_not_found(e: &Box<dyn std::error::Error + Send + Sync>) -> bool {
+    e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND)
+}
+
 /// The original of a part doclytics made with `edit_pdf`. A PDF edited by hand is named alike, but its original has no split note.
-async fn edited_original(client: &Client, base_url: &str, document: &Document) -> Option<u32> {
+async fn edited_original(client: &Client, base_url: &str, document: &Document, deletes_original: bool) -> Option<u32> {
     let original = document.original_file_name.as_deref().and_then(edited_part_of).filter(|original| *original < document.id)?;
     match get_document(client, base_url, original).await {
         Ok(read) => split_note(&read).map(|_| original),
-        Err(_) => Some(original), // deleted after the split, or unreadable: better not split twice
+        Err(e) => (deletes_original && is_not_found(&e)).then_some(original),
     }
 }
 
@@ -199,7 +215,7 @@ async fn edited_original(client: &Client, base_url: &str, document: &Document) -
 async fn tag_original(client: &Client, base_url: &str, fields: &Vec<Field>, id: u32, delete_original: bool) {
     let fresh = match get_document(client, base_url, id).await {
         Ok(fresh) => fresh,
-        Err(e) if delete_original && e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) => return,
+        Err(e) if delete_original && is_not_found(&e) => return,
         Err(e) => {
             slog_scope::error!("Document {}: split, but reading it to mark it tagged failed; a later run processes it without splitting: {}", id, e);
             return;
@@ -225,14 +241,17 @@ pub fn ranges(groups: &[Vec<u32>]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 
-/// Whether the printed page numbers confirm every place where a group skips or turns back.
+/// Whether printed page numbers confirm every place where a group skips or turns back:
+/// the page there carries the number after the group's last printed one, and the same total.
 fn order_is_printed(groups: &[Vec<u32>], fingerprints: &[Fingerprint]) -> bool {
     let printed = |page: u32| fingerprints.get(page as usize - 1).and_then(|f| f.printed);
-    groups.iter().flat_map(|g| g.windows(2)).filter(|w| w[1] != w[0] + 1)
-        .all(|w| matches!((printed(w[0]), printed(w[1])), (Some(a), Some(b)) if a < b))
+    groups.iter().all(|group| (1..group.len()).filter(|&i| group[i] != group[i - 1] + 1).all(|i| {
+        let before = group[..i].iter().rev().find_map(|&page| printed(page));
+        matches!((before, printed(group[i])), (Some(a), Some(b)) if b.page == a.page + 1 && (a.total == b.total || a.total.is_none() || b.total.is_none()))
+    }))
 }
 
-/// Stage 1 for all pages. Fails when more than one page in ten gives no fingerprint: the groups would be guesses.
+/// Stage 1 for all pages. Fails when more than one page in ten (at least two) gives no fingerprint: the groups would be guesses.
 async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -> Result<Vec<Fingerprint>, String> {
     let mut found = Vec::new();
     let mut failed = 0;
@@ -247,7 +266,7 @@ async fn fingerprints(llm: &LlmClient, model: &str, id: u32, texts: &[String]) -
             Ok(fingerprint) => fingerprint,
             Err(e) => {
                 failed += 1;
-                if failed * 10 > texts.len() {
+                if failed > (texts.len() / 10).max(1) {
                     return Err(format!("no fingerprint of {} pages, last of page {}: {}", failed, i + 1, e));
                 }
                 slog_scope::warn!("Document {}: no fingerprint of page {}, using its first words: {}", id, i + 1, e);
@@ -296,7 +315,7 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
     let id = document.id;
     let original = match split_original(document) {
         Some(original) => Some(original),
-        None => edited_original(client, base_url, document).await,
+        None => edited_original(client, base_url, document, config.delete_original).await,
     };
     if let Some(original) = original {
         slog_scope::info!("Document {}: part of a split of document {}, split check skipped", id, original);
@@ -342,8 +361,8 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         slog_scope::info!("Document {}: would split into pages {} (dry run)", id, pages);
         return Outcome::Reread(fresh);
     }
-    if fresh.modified != document.modified || fresh.page_count != document.page_count {
-        slog_scope::warn!("Document {}: changed during the split check, not split into pages {}; left for a later run", id, pages);
+    if fresh.content != document.content || fresh.page_count != document.page_count || split_note(&fresh) != split_note(document) {
+        slog_scope::warn!("Document {}: its pages changed during the split check, not split into pages {}; left for a later run", id, pages);
         return Outcome::Handled;
     }
     let result = if consecutive(&groups) {
@@ -366,7 +385,7 @@ pub async fn split_if_multiple(client: &Client, base_url: &str, llm: &LlmClient,
         None => format!("{}{}", SPLIT_NOTE, pages),
     };
     if let Err(e) = add_note(client, base_url, id, &note).await {
-        slog_scope::error!("Document {}: split requested, but leaving its note failed; a later run may split it again: {}", id, e);
+        slog_scope::error!("Document {}: split requested, but leaving its note failed; a later run may split it or check its parts again: {}", id, e);
     }
     // The parts copy the original's custom fields when paperless's task runs: tagging the original before then would mark them tagged too.
     let status = match task {
@@ -500,18 +519,22 @@ mod tests {
 
     #[test]
     fn reordered_pages_need_printed_page_numbers() {
-        let scan = |printed: &[Option<u32>]| printed.iter().map(|&printed| Fingerprint { line: String::new(), printed }).collect::<Vec<_>>();
+        let scan = |pages: &[&str]| pages.iter().map(|page| Fingerprint { line: String::new(), printed: printed(page) }).collect::<Vec<_>>();
         let groups = vec![vec![1, 3], vec![2]];
-        assert!(order_is_printed(&groups, &scan(&[Some(1), Some(1), Some(2)])));
-        assert!(!order_is_printed(&groups, &scan(&[Some(2), Some(1), Some(1)])));
-        assert!(!order_is_printed(&groups, &scan(&[Some(1), None, None])));
-        assert!(order_is_printed(&[vec![1, 2], vec![3]], &scan(&[None, None, None])));
+        assert!(order_is_printed(&groups, &scan(&["1/2", "1", "Page 2 of 2"])));
+        assert!(order_is_printed(&groups, &scan(&["1", "1/1", "2/2"])));
+        assert!(!order_is_printed(&groups, &scan(&["2", "1", "1"])));
+        assert!(!order_is_printed(&groups, &scan(&["1", "", ""])));
+        assert!(!order_is_printed(&groups, &scan(&["1/2", "1/3", "2/3"])), "another document's total");
+        assert!(!order_is_printed(&groups, &scan(&["1/4", "1", "3/4"])), "a page is missing between");
+        assert!(order_is_printed(&[vec![1, 2, 5, 6], vec![3, 4]], &scan(&["1/2", "", "1/1", "", "2/2", ""])), "blank backs");
+        assert!(order_is_printed(&[vec![1, 2], vec![3]], &scan(&["", "", ""])));
     }
 
     #[test]
     fn fingerprint_keeps_what_the_page_shows() {
         let answer = r#"{"page": "2/3", "sender": "Stadtwerke\nMusterstadt", "recipient": "", "date": null, "reference": "4711]", "subject": "n/a", "opening": "true", "closing": false}"#;
-        assert_eq!(fingerprint(answer, "x", 2), Some(Fingerprint { line: "page 2/3 | starts | ref 4711] | from Stadtwerke Musterstadt".to_string(), printed: Some(2) }));
+        assert_eq!(fingerprint(answer, "x", 2), Some(Fingerprint { line: "page 2/3 | starts | ref 4711] | from Stadtwerke Musterstadt".to_string(), printed: Some(Printed { page: 2, total: Some(3) }) }));
         assert_eq!(fingerprint(r#"{"closing": true}"#, "Dear \n Ms Example", 2).unwrap().line, "ends | text: Dear Ms Example");
         assert_eq!(fingerprint("no idea", "x", 2), None);
         assert_eq!(fingerprint("[1]", "x", 2), None);
@@ -538,9 +561,9 @@ mod tests {
     }
 
     /// Runs the whole split check against a stub paperless and a stub LLM that only knows what the prompts show.
-    /// `modified` is the document's date when read again after the LLM calls; `failing` makes the LLM fail on every page.
+    /// `content` is the document's text when read again after the LLM calls; `failing` makes the LLM fail on every page.
     /// Returns the outcome, the bodies of the `bulk_edit` requests and the length of the longest prompt.
-    async fn split_scan(scan: &Scan, modified: &str, failing: bool) -> (Outcome, Vec<Value>, usize) {
+    async fn split_scan(scan: &Scan, content: &str, failing: bool) -> (Outcome, Vec<Value>, usize) {
         use axum::http::{Method, StatusCode, Uri};
         use std::sync::{Arc, Mutex};
         let length = |letter: usize| scan.iter().filter(|p| p.0 == letter).count();
@@ -559,7 +582,7 @@ mod tests {
         let longest: Arc<Mutex<usize>> = Default::default();
         let (edit_log, prompt_log, answer_document) = (edits.clone(), longest.clone(), {
             let mut read_again = document.clone();
-            read_again["modified"] = modified.into();
+            read_again["content"] = content.into();
             read_again.to_string()
         });
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: axum::body::Bytes| {
@@ -657,6 +680,6 @@ mod tests {
         let (outcome, edits, _) = split_scan(&letter_pages(&[2, 1]), "later", false).await;
         assert!(matches!(outcome, Outcome::Handled) && edits.is_empty());
         let (outcome, edits, _) = split_scan(&letter_pages(&[2, 1]), "later", true).await;
-        assert!(matches!(outcome, Outcome::Reread(fresh) if fresh.modified == "later") && edits.is_empty());
+        assert!(matches!(outcome, Outcome::Reread(fresh) if fresh.content == "later") && edits.is_empty());
     }
 }
