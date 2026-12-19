@@ -9,8 +9,8 @@ const MIN_PAGE_TOKENS: usize = 50;
 fn weight(c: char) -> usize {
     match c {
         ' ' => 1,
-        c if c.is_uppercase() && c < '\u{250}' => 2,
-        c if c.is_alphabetic() && c < '\u{250}' => 1,
+        'a'..='z' => 1,
+        'A'..='Z' => 2,
         _ => 3,
     }
 }
@@ -21,7 +21,7 @@ pub fn tokens(text: &str) -> usize {
 
 /// Tokens a prompt may use: the context less room for the answer.
 pub fn budget(context: usize) -> usize {
-    context - (context / 4).min(4096)
+    context - context / 4
 }
 
 /// Bytes the longest run of characters within `room` tokens takes.

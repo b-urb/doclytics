@@ -24,17 +24,27 @@ pub struct LlmConfig {
 pub struct LlmError {
     message: String,
     status: Option<u16>,
-    setup: bool,
+    document_suspect: bool,
 }
 
 impl LlmError {
-    fn new(message: impl ToString, status: Option<u16>) -> Self {
-        LlmError { message: message.to_string(), status, setup: false }
+    fn connection(e: reqwest::Error) -> Self {
+        LlmError { message: e.to_string(), status: None, document_suspect: false }
+    }
+
+    /// 500 counts because a document can crash the model; rate limits, credit and gateway errors have nothing to do with it.
+    fn status(status: u16, message: String) -> Self {
+        LlmError { message, status: Some(status), document_suspect: matches!(status, 400 | 413 | 500) }
+    }
+
+    /// The backend answered, but not with anything usable.
+    fn answer(message: String, document_suspect: bool) -> Self {
+        LlmError { message, status: None, document_suspect }
     }
 
     /// A problem with the configuration that every document would meet.
     pub fn setup(message: String) -> Self {
-        LlmError { message, status: None, setup: true }
+        LlmError { message, status: None, document_suspect: false }
     }
 
     /// The backend refused this request, as it does with a prompt longer than the context.
@@ -107,8 +117,15 @@ impl LlmClient {
         // A request without a prompt loads the model with the server's default context, as the chat requests do. `/api/show` only knows the model's maximum.
         let load = self.http.post(format!("{}/api/generate", root)).json(&json!({"model": model}));
         load.send().await.ok()?.error_for_status().ok()?;
-        let loaded: Value = self.http.get(format!("{}/api/ps", root)).send().await.ok()?.json().await.ok()?;
-        loaded_context(&loaded, model)
+        let loaded: Value = match self.http.get(format!("{}/api/ps", root)).send().await {
+            Ok(res) => res.json().await.unwrap_or_default(),
+            Err(_) => Value::Null,
+        };
+        let context = loaded_context(&loaded, model);
+        if context.is_none() {
+            slog_scope::warn!("Ollama does not report the context of {}, documents are sent whole; set LLM_CONTEXT_TOKENS", model);
+        }
+        context
     }
 
     /// Whether the backend answers a tiny request. If not, a failed document is not the document's fault.
@@ -118,7 +135,7 @@ impl LlmClient {
 
     /// Whether the document caused the error, not the configuration or an outage.
     pub async fn blames_document(&self, model: &str, error: &LlmError) -> bool {
-        !error.setup && self.works(model).await
+        error.document_suspect && self.works(model).await
     }
 }
 
@@ -182,14 +199,14 @@ pub async fn ensure_model_available(llm: &LlmClient, model: &str) -> Result<(), 
 
 pub async fn generate_response(llm: &LlmClient, model: &str, prompt: String) -> Result<String, LlmError> {
     let res = llm.http.post(&llm.url).json(&request_body(model, &prompt, llm.zdr, llm.reasoning_effort.as_deref())).send().await
-        .map_err(|e| LlmError::new(e, None))?;
+        .map_err(LlmError::connection)?;
     let status = res.status();
-    let text = res.text().await.map_err(|e| LlmError::new(e, None))?;
+    let text = res.text().await.map_err(LlmError::connection)?;
     if !status.is_success() {
-        return Err(LlmError::new(format!("LLM request failed with {}: {}", status, text), Some(status.as_u16())));
+        return Err(LlmError::status(status.as_u16(), format!("LLM request failed with {}: {}", status, text)));
     }
-    let body = serde_json::from_str(&text).map_err(|e| LlmError::new(e, None))?;
-    let content = response_content(&body).map_err(|e| LlmError::new(e, None))?;
+    let body: Value = serde_json::from_str(&text).map_err(|e| LlmError::answer(e.to_string(), false))?;
+    let content = response_content(&body).map_err(|e| LlmError::answer(e, body.get("error").is_none()))?;
     slog_scope::debug!("Response from LLM:\n {}", content);
     Ok(content)
 }
@@ -250,6 +267,14 @@ mod tests {
         assert_eq!(loaded_context(&body, "x"), None);
         assert_eq!(loaded_context(&json!({"models": [{"name": "m"}]}), "m"), None);
         assert_eq!(loaded_context(&json!({"error": "not found"}), "m"), None);
+    }
+
+    #[test]
+    fn only_refusals_crashes_and_unusable_answers_point_at_the_document() {
+        for (status, suspect) in [(400, true), (413, true), (500, true), (401, false), (402, false), (404, false), (429, false), (502, false), (503, false)] {
+            assert_eq!(LlmError::status(status, String::new()).document_suspect, suspect, "{}", status);
+        }
+        assert!(LlmError::status(400, String::new()).refused() && !LlmError::status(500, String::new()).refused());
     }
 
     #[test]

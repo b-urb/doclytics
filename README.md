@@ -173,9 +173,9 @@ Doclytics talks to one OpenAI-compatible chat-completions endpoint. Ollama, Open
 
 ## Long documents
 
-Every prompt is fitted to the model's context, with a quarter of it (at most 4096 tokens) kept free for the answer. A document that does not fit is sent as its first pages plus about its last page, with `[...]` in between.
+Every prompt is fitted to the model's context, with a quarter of it kept free for the answer. A document that does not fit is sent as its first pages plus about its last page, with `[...]` in between.
 
-* **Ollama:** doclytics loads the model and reads the context it really runs with from `/api/ps`, before each prompt. That is `OLLAMA_CONTEXT_LENGTH`, the model's `num_ctx`, or Ollama's default for your VRAM. Versions that do not report it need `LLM_CONTEXT_TOKENS`.
+* **Ollama:** doclytics loads the model and reads the context it really runs with from `/api/ps`, before each prompt. That is `OLLAMA_CONTEXT_LENGTH`, the model's `num_ctx`, or Ollama's default for your VRAM. Where it is not reported (older versions, `OLLAMA_KEEP_ALIVE=0`), doclytics logs a warning and sends documents whole: set `LLM_CONTEXT_TOKENS`.
 * **Other backends:** set `LLM_CONTEXT_TOKENS`. Without it documents are sent whole.
 * Tokens are estimated from the characters, on the high side. If the backend still refuses a metadata or tag prompt (400 or 413), doclytics tries again with half the text, then a quarter.
 
@@ -184,7 +184,7 @@ Every prompt is fitted to the model's context, with a quarter of it (at most 409
 When a document gets no metadata (the prompt is refused at every size, the answer is no usable JSON, or paperless rejects the metadata), doclytics logs the reason and leaves a note on it: `doclytics: failed 1x, next try from 2026-12-21: <reason>`. Runs before that date skip the document. The wait is 2 days, then 4, 8, 16 and at most 30. A new failure replaces the note and a success deletes it.
 
 * To try a document at once, delete its note. Do that too after you fixed a setting that made documents fail.
-* If the LLM backend does not answer a tiny test request either, the document is not to blame: it gets no note and the next run tries it again. The same goes for an unreachable paperless.
+* If the LLM backend is unreachable, over its limits (429, 402), failing at its gateway (502, 503) or does not answer a tiny test request either, the document is not to blame: it gets no note and the next run tries it again. The same goes for an unreachable paperless.
 * The paperless token needs permission to add and delete notes.
 
 ## Docker Integration
