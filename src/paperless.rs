@@ -214,6 +214,11 @@ pub async fn add_note(client: &Client, base_url: &str, id: u32, note: &str) -> R
     Ok(())
 }
 
+pub async fn delete_note(client: &Client, base_url: &str, id: u32, note: u64) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    client.delete(format!("{}/api/documents/{}/notes/?id={}", base_url, id, note)).send().await?.error_for_status()?;
+    Ok(())
+}
+
 #[derive(Debug, PartialEq)]
 pub enum TaskStatus {
     Done,

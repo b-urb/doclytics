@@ -12,6 +12,7 @@ paperless_token = "REPLACE_ME"
 # llm_model = "openai/gpt-4o-mini"
 # doclytics_zdr = false
 # llm_reasoning_effort = "none"
+# llm_context_tokens = 32768
 
 # ollama_host = "localhost"
 # ollama_port = 11434
