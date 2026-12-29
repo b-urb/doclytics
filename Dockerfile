@@ -1,4 +1,4 @@
-FROM rust:1.100
+FROM rust:1.101
 
 WORKDIR /usr/doclytics
 COPY . .
